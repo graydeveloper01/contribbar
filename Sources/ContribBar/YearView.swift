@@ -1,11 +1,14 @@
 import SwiftUI
 
-/// The classic GitHub contribution grid, drawn in a Canvas with hover details.
+/// The classic GitHub contribution grid, drawn in a Canvas with hover details. Weekly, each
+/// column collapses into one tall cell for the week's total, keeping the same months and width.
 struct YearView: View {
     let snapshot: ContributionSnapshot
+    let granularity: Granularity
     let width: CGFloat
 
     @State private var hovered: ContributionDay?
+    @State private var hoveredWeek: Period?
     @Environment(\.palette) private var palette
 
     private let gap: CGFloat = 2
@@ -17,6 +20,12 @@ struct YearView: View {
         let cell = ((width - labelWidth) - gap * CGFloat(columns.count - 1)) / CGFloat(max(columns.count, 1))
         let step = cell + gap
         let height = headerHeight + step * 7 - gap
+        let weekly = granularity == .weekly
+        // Each grid column's week total; nil for the partial first column, which weeks leave out.
+        let weekByColumn: [Period?] = {
+            let byStart = Dictionary(uniqueKeysWithValues: snapshot.weeks.map { ($0.id, $0) })
+            return columns.map { $0.compactMap { $0 }.first.flatMap { byStart[$0.date] } }
+        }()
 
         VStack(alignment: .leading, spacing: 10) {
             Canvas { context, _ in
@@ -38,6 +47,19 @@ struct YearView: View {
                         at: CGPoint(x: x, y: 0),
                         anchor: .topLeading
                     )
+                }
+
+                if weekly {
+                    for (col, week) in weekByColumn.enumerated() {
+                        guard let week else { continue }
+                        let rect = CGRect(x: labelWidth + CGFloat(col) * step, y: headerHeight, width: cell, height: step * 7 - gap)
+                        let path = Path(roundedRect: rect, cornerRadius: 3)
+                        context.fill(path, with: .color(palette.color(week.level)))
+                        if week == hoveredWeek {
+                            context.stroke(path, with: .color(.primary.opacity(0.8)), lineWidth: 1.5)
+                        }
+                    }
+                    return
                 }
 
                 // Weekday labels on Mon/Wed/Fri rows, like GitHub.
@@ -72,9 +94,12 @@ struct YearView: View {
                 case .active(let point):
                     let col = Int(((point.x - labelWidth) / step).rounded(.down))
                     let row = Int(((point.y - headerHeight) / step).rounded(.down))
-                    hovered = columns.indices.contains(col) && (0..<7).contains(row) ? columns[col][row] : nil
+                    let inGrid = columns.indices.contains(col) && (0..<7).contains(row)
+                    hovered = inGrid && !weekly ? columns[col][row] : nil
+                    hoveredWeek = inGrid && weekly ? weekByColumn[col] : nil
                 case .ended:
                     hovered = nil
+                    hoveredWeek = nil
                 }
             }
 
@@ -82,8 +107,14 @@ struct YearView: View {
                 Group {
                     if let day = hovered {
                         Text("\(day.contributionCount.contributionsLabel) on \(day.day, format: .dateTime.weekday(.abbreviated).month(.abbreviated).day().year())")
+                    } else if let week = hoveredWeek {
+                        if week == snapshot.thisWeek {
+                            Text("\(week.count.contributionsLabel) so far this week")
+                        } else {
+                            Text("\(week.count.contributionsLabel) in the week of \(week.start, format: .dateTime.month(.abbreviated).day().year())")
+                        }
                     } else {
-                        Text("Hover over a day for details")
+                        Text("Hover over a \(granularity.unit) for details")
                     }
                 }
                 .font(.callout)
@@ -104,12 +135,13 @@ struct YearView: View {
                 .foregroundStyle(.secondary)
             }
 
+            let periods = snapshot.periods(granularity)
             HStack(spacing: 8) {
-                StatTile(title: "Current streak", value: "\(snapshot.currentStreak) days", symbol: "flame.fill")
-                StatTile(title: "Longest streak", value: "\(snapshot.longestStreak) days", symbol: "trophy.fill")
+                StatTile(title: "Current streak", value: unitCount(snapshot.currentStreak(granularity), granularity.unit), symbol: "flame.fill")
+                StatTile(title: "Longest streak", value: unitCount(snapshot.longestStreak(granularity), granularity.unit), symbol: "trophy.fill")
                 StatTile(
-                    title: "Active days",
-                    value: "\(RangeStats(snapshot.days).activeDays) / \(snapshot.days.count)",
+                    title: "Active \(granularity.unit)s",
+                    value: "\(RangeStats(periods).active) / \(periods.count)",
                     symbol: "calendar"
                 )
             }

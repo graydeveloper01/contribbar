@@ -2,12 +2,22 @@ import AppKit
 import SwiftUI
 
 enum Tab: String, CaseIterable, Identifiable {
+    // Raw values are what's saved, so they keep their original (daily) names.
     case today = "Today"
     case week = "7 Days"
     case month = "30 Days"
     case year = "Year"
 
     var id: Self { self }
+
+    func title(_ granularity: Granularity) -> String {
+        switch (self, granularity) {
+        case (.today, .weekly): "This Week"
+        case (.week, .weekly): "12 Weeks"
+        case (.month, .weekly): "26 Weeks"
+        default: rawValue
+        }
+    }
 }
 
 enum Appearance {
@@ -55,6 +65,11 @@ extension UserDefaults {
     @objc dynamic var theme: String {
         string(forKey: Appearance.themeKey) ?? Theme.system.rawValue
     }
+
+    /// KVO-observable mirror of `Granularity.key`, so the menu bar follows the panel's toggle.
+    @objc dynamic var granularity: String {
+        string(forKey: Granularity.key) ?? Granularity.daily.rawValue
+    }
 }
 
 struct PopoverView: View {
@@ -68,6 +83,7 @@ struct PopoverView: View {
     @AppStorage("selectedTab") private var tab: Tab = .today
     @AppStorage(Appearance.transparencyKey) private var transparency = Appearance.defaultTransparency
     @AppStorage(Appearance.themeKey) private var theme: Theme = .system
+    @AppStorage(Granularity.key) private var granularity: Granularity = .daily
     @State private var showingSettings = false
 
     var body: some View {
@@ -83,8 +99,17 @@ struct PopoverView: View {
                     .scrollBounceBehavior(.basedOnSize)
                 } else {
                     VStack(alignment: .leading, spacing: 14) {
-                        Picker("View", selection: $tab) {
-                            ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
+                        HStack(spacing: 12) {
+                            Picker("View", selection: $tab) {
+                                ForEach(Tab.allCases) { Text($0.title(granularity)).tag($0) }
+                            }
+                            .frame(width: 360, alignment: .leading)  // fits the weekly titles; the same in both modes so nothing jumps
+                            Spacer(minLength: 0)
+                            Picker("Count by", selection: $granularity) {
+                                ForEach(Granularity.allCases) { Text($0.title).tag($0) }
+                            }
+                            .fixedSize()
+                            .help("Count contributions by day or by week, here and in the menu bar")
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
@@ -136,11 +161,14 @@ struct PopoverView: View {
 
     @ViewBuilder private var content: some View {
         if let snapshot = store.snapshot {
-            switch tab {
-            case .today: TodayView(snapshot: snapshot)
-            case .week: RangeView(days: snapshot.last(7), kind: .week)
-            case .month: RangeView(days: snapshot.last(30), kind: .month)
-            case .year: YearView(snapshot: snapshot, width: Self.contentWidth)
+            switch (tab, granularity) {
+            case (.today, .daily): TodayView(snapshot: snapshot)
+            case (.today, .weekly): ThisWeekView(snapshot: snapshot)
+            case (.week, .daily): RangeView(periods: snapshot.last(7).map(\.period), kind: .days7)
+            case (.month, .daily): RangeView(periods: snapshot.last(30).map(\.period), kind: .days30)
+            case (.week, .weekly): RangeView(periods: snapshot.lastWeeks(12), kind: .weeks12)
+            case (.month, .weekly): RangeView(periods: snapshot.lastWeeks(26), kind: .weeks26)
+            case (.year, _): YearView(snapshot: snapshot, granularity: granularity, width: Self.contentWidth)
             }
         } else if store.isLoading {
             ProgressView()

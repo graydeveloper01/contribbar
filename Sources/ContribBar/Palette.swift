@@ -49,12 +49,11 @@ private extension NSColor {
 }
 
 enum MenuBarIcon {
-    /// A row of tiny squares, one per day — drawn lazily so colors match the menu bar's appearance.
-    static func image(for days: [ContributionDay]) -> NSImage {
+    /// A row of tiny squares, one per day or week — drawn lazily so colors match the menu bar's appearance.
+    static func image(for levels: [ContributionLevel]) -> NSImage {
         let cell: CGFloat = 6, gap: CGFloat = 1.5
-        let count = max(days.count, 1)
+        let count = max(levels.count, 1)
         let size = NSSize(width: CGFloat(count) * cell + CGFloat(count - 1) * gap, height: cell)
-        let levels = days.map(\.contributionLevel)
         let image = NSImage(size: size, flipped: false) { _ in
             for (index, level) in levels.enumerated() {
                 let rect = NSRect(x: CGFloat(index) * (cell + gap), y: 0, width: cell, height: cell)

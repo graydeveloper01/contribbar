@@ -25,7 +25,11 @@ final class StatusController: NSObject {
             button.action = #selector(togglePanel)
             button.imagePosition = .imageLeading
         }
-        snapshotSubscription = store.$snapshot.sink { [weak self] in self?.updateButton($0) }
+        snapshotSubscription = store.$snapshot
+            .combineLatest(UserDefaults.standard.publisher(for: \.granularity).removeDuplicates())
+            .sink { [weak self] snapshot, granularity in
+                self?.updateButton(snapshot, granularity: Granularity(rawValue: granularity) ?? .daily)
+            }
         // Applying the theme to the window (not just SwiftUI) also switches the glass and the AppKit-backed colors.
         themeSubscription = UserDefaults.standard.publisher(for: \.theme).sink { [weak self] value in
             self?.panel.appearance = (Theme(rawValue: value) ?? .system).nsAppearance
@@ -36,14 +40,20 @@ final class StatusController: NSObject {
         })
     }
 
-    private func updateButton(_ snapshot: ContributionSnapshot?) {
+    private func updateButton(_ snapshot: ContributionSnapshot?, granularity: Granularity) {
         guard let button = statusItem.button else { return }
         if let snapshot {
-            button.image = MenuBarIcon.image(for: snapshot.last(7))
-            button.title = " \(snapshot.today.contributionCount)"
+            let recent = Array(snapshot.periods(granularity).suffix(7))
+            let current = recent.last?.count ?? 0
+            button.image = MenuBarIcon.image(for: recent.map(\.level))
+            button.title = " \(current)"
+            button.toolTip = granularity == .daily
+                ? "\(current.contributionsLabel) today"
+                : "\(current.contributionsLabel) so far this week"
         } else {
             button.image = NSImage(systemSymbolName: "square.grid.3x3.fill", accessibilityDescription: "GitHub contributions")
             button.title = ""
+            button.toolTip = nil
         }
     }
 

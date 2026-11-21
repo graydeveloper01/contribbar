@@ -23,6 +23,18 @@ The menu bar shows today's count next to the last 7 days as little green squares
 | **30 Days** | The same, over 30 days; hover over a bar for that day's details |
 | **Year** | The familiar GitHub contribution grid; hover over any day for its count |
 
+Switch the panel from **Daily** to **Weekly** and everything counts by week (Sunday to Saturday) instead, menu bar included, so one quiet day doesn't stand out against a good week:
+
+| Tab | What you see when counting weekly |
+|---|---|
+| **This Week** | This week so far, compared with the same point last week and your 12-week average, plus streaks of active weeks |
+| **12 Weeks** / **26 Weeks** | Bar chart of weekly totals, with total, average, active weeks and best week |
+| **Year** | The year's grid with each week condensed into a single cell |
+
+| Year, weekly | 12 Weeks |
+|---|---|
+| <img src="docs/screenshots/year-weekly-dark.png" alt="Year tab counting weekly: each week of the year as one cell"> | <img src="docs/screenshots/weeks-light.png" alt="12 Weeks tab: bar chart of weekly totals"> |
+
 Other features:
 
 - Works **without a token**: just enter a GitHub username.
@@ -113,7 +125,7 @@ Sources/ContribBar/
 ├── GitHubClient.swift        GraphQL API (token)
 ├── PublicContributions.swift Public profile graph (no token)
 ├── TokenStore.swift          Keychain and `gh auth token`
-├── Models.swift              Days, streaks, stats
+├── Models.swift              Days, weeks, streaks, stats
 ├── Palette.swift             GitHub greens, panel level colors, and the menu bar icon
 ├── Finish.swift              Solid finishes (Cobalt, Fire Opal, Emerald, Sand) and their plate renderer
 ├── PopoverView.swift         Panel layout, header, footer
