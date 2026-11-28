@@ -14,6 +14,7 @@ enum WorkAvailability: Equatable, Sendable {
     case ready(String)
 
     var isReady: Bool { if case .ready = self { true } else { false } }
+    var readyLogin: String? { if case .ready(let login) = self { login } else { nil } }
     var isMismatch: Bool { if case .accountMismatch = self { true } else { false } }
     /// States 1–3: shown as the gh setup checklist.
     var needsSetup: Bool {
@@ -35,6 +36,7 @@ enum WorkAvailability: Equatable, Sendable {
         switch status {
         case .notInstalled: return .ghNotInstalled
         case .signedOut(let path): return .ghSignedOut(path: path)
+        case .timedOut: return .checking  // no answer isn't "signed out"; the panel offers Check again
         case .signedIn(let account):
             if let shown = contributionsLogin, shown.caseInsensitiveCompare(account.login) != .orderedSame {
                 return .accountMismatch(ghLogin: account.login)
@@ -42,6 +44,19 @@ enum WorkAvailability: Equatable, Sendable {
             guard account.canReadPrivateRepos else { return .missingRepoScope(path: account.path, login: account.login) }
             return .ready(account.login)
         }
+    }
+
+    /// The disabled Work button's tooltip, naming what actually shows the other account in Contributions.
+    static func mismatchReason(ghLogin: String, username: String?, tokenSource: TokenSource?) -> String {
+        let fix = if username != nil {
+            "Clear the username in Settings to turn them on."
+        } else if tokenSource == .keychain {
+            "Remove the saved token in Settings to turn them on."
+        } else {
+            // Contributions also use gh's token, so gh's account just changed and one side hasn't caught up.
+            "Your GitHub CLI account just changed. Refresh to catch up."
+        }
+        return "Pull requests, CI and deploys use your GitHub CLI account (@\(ghLogin)). \(fix)"
     }
 }
 
@@ -198,12 +213,13 @@ struct PullRequest: Identifiable, Hashable, Sendable {
     let mergeable: Mergeable
     let additions: Int
     let deletions: Int
-    let checks: [PRCheck]
+    // Variables so a poll with a partial error can keep the last known checks or request time.
+    var checks: [PRCheck]
     /// All checks on the head commit; can exceed `checks.count` when there are more than were fetched.
-    let checkCount: Int
-    let rollupState: String?
-    /// When your review was last requested (or anyone's, if yours isn't in the timeline).
-    let reviewRequestedAt: Date?
+    var checkCount: Int
+    var rollupState: String?
+    /// When the request that put this PR in your queue was made (see `ReviewRequests.requestedAt`).
+    var reviewRequestedAt: Date?
     /// The head commit, whose workflow runs the CI tab shows.
     var headSHA: String?
     var headRefName: String?
@@ -214,11 +230,51 @@ struct PullRequest: Identifiable, Hashable, Sendable {
     var failedChecks: [PRCheck] { checks.filter { $0.state == .failed } }
     /// Checks executing right now (not queued, waiting or stuck), which keep polling fast and the menu bar spinning.
     func liveChecks(now: Date) -> [PRCheck] { checks.filter { $0.isLive(now: now) } }
-    var runningChecks: [PRCheck] { checks.filter { $0.state == .running } }
+    /// Checks pending, but none executing now (queued, waiting for approval, or stuck).
+    func isQueued(now: Date) -> Bool { ci == .running && liveChecks(now: now).isEmpty }
     /// Where the Log button goes: the first failing check's page, else the PR's checks tab.
     var failingLogURL: URL? {
         guard ci == .failed else { return nil }
         return failedChecks.lazy.compactMap(\.url).first ?? url.appending(path: "checks")
+    }
+}
+
+/// Working out how long a review request has been waiting.
+enum ReviewRequests {
+    enum Reviewer: Hashable, Sendable {
+        /// Lowercased login.
+        case user(String)
+        /// `org/team-slug`, lowercased.
+        case team(String)
+    }
+
+    struct Event: Sendable {
+        let at: Date
+        /// nil for reviewers the token can't see (or bots and mannequins).
+        let reviewer: Reviewer?
+    }
+
+    /// - Parameters:
+    ///   - events: the PR's latest review-request events.
+    ///   - pending: who's still requested now; nil if unknown.
+    /// - Returns: your own request's latest time if you're asked by name; else, for a request through a team,
+    ///   each still-requested team's latest request and the longest-waiting of those; else the earliest
+    ///   request still pending (or the earliest seen). Never simply the newest request to anyone.
+    static func requestedAt(events: [Event], pending: Set<Reviewer>?, viewer: String) -> Date? {
+        func isPending(_ reviewer: Reviewer) -> Bool { pending?.contains(reviewer) ?? true }
+        let events = events.sorted { $0.at < $1.at }
+        let me = Reviewer.user(viewer.lowercased())
+        if isPending(me), let mine = events.last(where: { $0.reviewer == me }) { return mine.at }
+
+        var latestByTeam: [Reviewer: Date] = [:]
+        for event in events {
+            guard let team = event.reviewer, case .team = team, isPending(team) else { continue }
+            latestByTeam[team] = event.at
+        }
+        if let longest = latestByTeam.values.min() { return longest }
+
+        let stillPending = events.first { $0.reviewer.map(isPending) ?? false }
+        return (stillPending ?? events.first)?.at
     }
 }
 

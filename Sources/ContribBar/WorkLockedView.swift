@@ -26,7 +26,7 @@ struct WorkLockedView: View {
 
             VStack(spacing: 0) {
                 step(1, "GitHub CLI installed", installState) {
-                    if let path = work.availability.ghPath {
+                    if let path = work.availability.ghPath ?? work.ghTimedOutPath {
                         Text(path).font(.system(size: 12).monospaced())
                     } else {
                         CommandHint(command: "brew install gh")
@@ -34,11 +34,16 @@ struct WorkLockedView: View {
                 }
                 Divider().padding(.horizontal, 10)
                 step(2, "Sign in", signInState) {
-                    switch signInState {
-                    case .done:
-                        if case .missingRepoScope(_, let login) = work.availability { Text("@\(login)") }
-                    case .current: CommandHint(command: "gh auth login")
-                    case .pending: Text("after installing")
+                    if work.ghTimedOutPath != nil {
+                        // gh hung (often a Keychain prompt after an upgrade): not signed out, so no "gh auth login".
+                        Text("didn't respond, check again")
+                    } else {
+                        switch signInState {
+                        case .done:
+                            if case .missingRepoScope(_, let login) = work.availability { Text("@\(login)") }
+                        case .current: CommandHint(command: "gh auth login")
+                        case .pending: Text("after installing")
+                        }
                     }
                 }
                 Divider().padding(.horizontal, 10)
@@ -77,7 +82,8 @@ struct WorkLockedView: View {
     }
 
     private var signInState: StepState {
-        switch work.availability {
+        if work.ghTimedOutPath != nil { return .current }
+        return switch work.availability {
         case .ghNotInstalled: .pending
         case .ghSignedOut: .current
         default: .done

@@ -15,7 +15,11 @@ struct WorkClient {
 
     // MARK: Pull requests
 
-    /// Every PR list in one request: aliased searches share the PR fields through a fragment.
+    /// Searches whose PRs are review requests, which also fetch who was requested and when.
+    static let requestAliases: Set<String> = ["direct", "requested"]
+
+    /// Every PR list in one request: aliased searches share the PR fields through a fragment. Only the
+    /// review-request searches fetch request events and pending reviewers, to keep the query's cost down.
     static func pullRequestsQuery(includeInvolved: Bool) -> String {
         let open = "is:open is:pr archived:false"
         var searches = [
@@ -26,7 +30,8 @@ struct WorkClient {
         ]
         if includeInvolved { searches.append(("involved", "\(open) involves:@me")) }
         let aliases = searches.map { alias, query in
-            "  \(alias): search(type: ISSUE, first: 50, query: \"\(query)\") { nodes { ...PR } }"
+            let fragments = requestAliases.contains(alias) ? "...PR ...Requests" : "...PR"
+            return "  \(alias): search(type: ISSUE, first: 50, query: \"\(query)\") { nodes { \(fragments) } }"
         }
         return """
         query {
@@ -43,29 +48,99 @@ struct WorkClient {
             ... on CheckRun { name status conclusion detailsUrl startedAt completedAt }
             ... on StatusContext { context state targetUrl createdAt }
           } } } } } }
+        }
+        fragment Requests on PullRequest {
+          reviewRequests(first: 10) { nodes { requestedReviewer { ...Reviewer } } }
           timelineItems(itemTypes: [REVIEW_REQUESTED_EVENT], last: 10) { nodes {
-            ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } } }
+            ... on ReviewRequestedEvent { createdAt requestedReviewer { ...Reviewer } }
           } }
+        }
+        fragment Reviewer on RequestedReviewer {
+          __typename
+          ... on User { login }
+          ... on Team { combinedSlug }
         }
         """
     }
 
-    /// A search that comes back null (a partial error) keeps its list from `previous`, so one bad poll
-    /// doesn't make PRs vanish from the panel and the menu bar.
-    func fetchPullRequests(includeInvolved: Bool, previous: PullRequestLists = .init()) async throws -> PullRequestLists {
-        let data: PRSearchData = try await graphQL(Self.pullRequestsQuery(includeInvolved: includeInvolved))
+    /// One poll's pull requests, plus what went missing from it.
+    struct PRFetch: Sendable {
+        var lists: PullRequestLists
+        /// GraphQL errors that came with the data (SAML-protected orgs, timeouts on one PR's checks…).
+        var errors: [String] = []
+        /// PR nodes that came back null or didn't decode.
+        var droppedNodes = 0
+    }
+
+    func fetchPullRequests(includeInvolved: Bool, previous: PullRequestLists = .init()) async throws -> PRFetch {
+        let query = Self.pullRequestsQuery(includeInvolved: includeInvolved)
+        let response: GraphQLResult<PRSearchData> = try await retrying { try await graphQLOnce(query, variables: [:]) }
+        return Self.pullRequests(response, includeInvolved: includeInvolved, previous: previous)
+    }
+
+    /// The same, from a response body (for tests).
+    static func pullRequests(json: Data, includeInvolved: Bool, previous: PullRequestLists = .init()) throws -> PRFetch {
+        try pullRequests(decodeGraphQL(json), includeInvolved: includeInvolved, previous: previous)
+    }
+
+    /// Partial errors keep the last known data rather than showing less than before:
+    /// - a search that comes back null keeps its whole list from `previous`;
+    /// - a search whose PRs all came back null (an SSO session that just expired) keeps its list too;
+    /// - a PR whose checks or review requests errored keeps those from its previous version.
+    private static func pullRequests(
+        _ response: GraphQLResult<PRSearchData>, includeInvolved: Bool, previous: PullRequestLists
+    ) -> PRFetch {
+        let data = response.data
         let me = data.viewer.login
-        func prs(_ search: PRSearchData.Search?, else fallback: [PullRequest]) -> [PullRequest] {
-            guard let search else { return fallback }
-            return search.nodes.compactMap { $0.value?.pullRequest(viewer: me) }
+        let hadErrors = !response.errors.isEmpty
+        // Which fields of which PR nodes errored: ["authored", "nodes", 3, "commits", …] → authored[3] ∋ "commits".
+        var broken: [String: [Int: Set<String>]] = [:]
+        for error in response.errors {
+            guard let path = error.path, path.count >= 4, case .key(let alias) = path[0], path[1] == .key("nodes"),
+                  case .index(let index) = path[2], case .key(let field) = path[3] else { continue }
+            broken[alias, default: [:]][index, default: []].insert(field)
         }
-        return PullRequestLists(
-            authored: prs(data.authored, else: previous.authored),
-            assigned: prs(data.assigned, else: previous.assigned),
-            directReviewRequests: prs(data.direct, else: previous.directReviewRequests),
-            allReviewRequests: prs(data.requested, else: previous.allReviewRequests),
-            involved: includeInvolved ? prs(data.involved, else: previous.involved ?? []) : nil
+        let before = Dictionary(
+            [previous.authored, previous.assigned, previous.directReviewRequests, previous.allReviewRequests,
+             previous.involved ?? []].joined().map { ($0.id, $0) },
+            uniquingKeysWith: { a, _ in a }
         )
+
+        var dropped = 0
+        func prs(_ alias: String, _ search: PRSearchData.Search?, else fallback: [PullRequest]) -> [PullRequest] {
+            guard let search else { return fallback }
+            let isRequests = requestAliases.contains(alias)
+            var list: [PullRequest] = []
+            for (index, node) in search.nodes.enumerated() {
+                guard let node = node.value else { continue }
+                var pr = node.pullRequest(viewer: me, isRequest: isRequests)
+                let fields = broken[alias]?[index] ?? []
+                if let old = before[pr.id] {
+                    if node.commits == nil || fields.contains("commits") {
+                        pr.checks = old.checks
+                        pr.checkCount = old.checkCount
+                        pr.rollupState = old.rollupState
+                    }
+                    if isRequests && (node.timelineItems == nil || !fields.isDisjoint(with: ["timelineItems", "reviewRequests"])) {
+                        pr.reviewRequestedAt = old.reviewRequestedAt
+                    }
+                }
+                list.append(pr)
+            }
+            let missing = search.nodes.count - list.count
+            dropped += missing
+            if hadErrors && missing > 0 && list.isEmpty { return fallback }
+            return list
+        }
+
+        let lists = PullRequestLists(
+            authored: prs("authored", data.authored, else: previous.authored),
+            assigned: prs("assigned", data.assigned, else: previous.assigned),
+            directReviewRequests: prs("direct", data.direct, else: previous.directReviewRequests),
+            allReviewRequests: prs("requested", data.requested, else: previous.allReviewRequests),
+            involved: includeInvolved ? prs("involved", data.involved, else: previous.involved ?? []) : nil
+        )
+        return PRFetch(lists: lists, errors: response.errors.map(\.message), droppedNodes: dropped)
     }
 
     // MARK: Transport
@@ -73,7 +148,8 @@ struct WorkClient {
     /// Posts a GraphQL query, retrying transient failures. Partial results are accepted: an org enforcing
     /// SAML SSO, for one, nulls out its PRs and adds an error, but everything else should still show.
     func graphQL<T: Decodable & Sendable>(_ query: String, variables: [String: String] = [:]) async throws -> T {
-        try await retrying { try await graphQLOnce(query, variables: variables) }
+        let response: GraphQLResult<T> = try await retrying { try await graphQLOnce(query, variables: variables) }
+        return response.data
     }
 
     private func retrying<T>(_ operation: () async throws -> T) async throws -> T {
@@ -88,7 +164,7 @@ struct WorkClient {
         }
     }
 
-    private func graphQLOnce<T: Decodable>(_ query: String, variables: [String: String]) async throws -> T {
+    private func graphQLOnce<T: Decodable>(_ query: String, variables: [String: String]) async throws -> GraphQLResult<T> {
         var request = URLRequest(url: URL(string: "https://api.github.com/graphql")!)
         request.httpMethod = "POST"
         request.setValue("bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -104,9 +180,14 @@ struct WorkClient {
         if status == 401 { throw ClientError.unauthorized }
         guard (200..<300).contains(status) else { throw ClientError.http(status) }
 
-        let decoded = try Self.decoder.decode(GraphQLEnvelope<T>.self, from: body)
-        if let data = decoded.data { return data }
-        throw ClientError.api(decoded.errors?.first?.message ?? "GitHub returned no data.")
+        return try Self.decodeGraphQL(body)
+    }
+
+    /// Data and any errors that came with it; no data at all is an error.
+    static func decodeGraphQL<T: Decodable>(_ body: Data) throws -> GraphQLResult<T> {
+        let decoded = try decoder.decode(GraphQLEnvelope<T>.self, from: body)
+        guard let data = decoded.data else { throw ClientError.api(decoded.errors?.first?.message ?? "GitHub returned no data.") }
+        return GraphQLResult(data: data, errors: decoded.errors ?? [])
     }
 
     /// GET on the REST API, retrying transient failures. With a cache, it sends the last ETag for this URL
@@ -202,12 +283,39 @@ final class RESTCache: Sendable {
     func record(notModified: Bool) {
         state.withLock { notModified ? ($0.stats.notModified += 1) : ($0.stats.fetched += 1) }
     }
+
+    /// Another account: none of its responses should be reused.
+    func removeAll() {
+        state.withLock { $0 = State() }
+    }
 }
 
+struct GraphQLFieldError: Decodable, Sendable {
+    /// One step of the path to the field that failed: an object key or a list index.
+    enum PathKey: Decodable, Equatable, Sendable {
+        case key(String)
+        case index(Int)
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let index = try? container.decode(Int.self) { self = .index(index) } else { self = .key(try container.decode(String.self)) }
+        }
+    }
+
+    let message: String
+    let path: [PathKey]?
+}
+
+struct GraphQLResult<T> {
+    let data: T
+    let errors: [GraphQLFieldError]
+}
+
+extension GraphQLResult: Sendable where T: Sendable {}
+
 private struct GraphQLEnvelope<T: Decodable>: Decodable {
-    struct GraphQLError: Decodable { let message: String }
     let data: T?
-    let errors: [GraphQLError]?
+    let errors: [GraphQLFieldError]?
 }
 
 /// Decodes to nil instead of failing the whole list (SAML-nulled nodes, or a node of an unexpected type).
@@ -273,11 +381,28 @@ private struct PRNode: Decodable {
             }
         }
     }
+    /// A User, Team, Bot or Mannequin; only users and teams are matched.
+    struct Reviewer: Decodable {
+        let __typename: String?
+        let login: String?
+        let combinedSlug: String?
+
+        var reviewer: ReviewRequests.Reviewer? {
+            switch __typename {
+            case "User": login.map { .user($0.lowercased()) }
+            case "Team": combinedSlug.map { .team($0.lowercased()) }
+            default: nil
+            }
+        }
+    }
     struct Timeline: Decodable { let nodes: [Lossy<RequestEvent>] }
     struct RequestEvent: Decodable {
-        struct Reviewer: Decodable { let login: String? }  // only Users carry a login; teams decode empty
         let createdAt: Date
         let requestedReviewer: Reviewer?
+    }
+    struct PendingRequests: Decodable {
+        struct Node: Decodable { let requestedReviewer: Reviewer? }
+        let nodes: [Lossy<Node>]
     }
 
     let number: Int
@@ -294,14 +419,24 @@ private struct PRNode: Decodable {
     let mergeable: String?
     let additions: Int
     let deletions: Int
-    let commits: Commits
-    let timelineItems: Timeline
+    /// Optional so a PR whose checks errored still shows (with its previous checks).
+    let commits: Commits?
+    /// Only fetched for review requests; nil there means they errored.
+    let timelineItems: Timeline?
+    let reviewRequests: PendingRequests?
 
-    func pullRequest(viewer: String) -> PullRequest {
-        let rollup = commits.nodes.last?.commit.statusCheckRollup
-        let events = timelineItems.nodes.compactMap(\.value)
-        // Prefer the request addressed to you by name; a team request (or a reviewer the token can't see) has no login.
-        let mine = events.last { $0.requestedReviewer?.login?.caseInsensitiveCompare(viewer) == .orderedSame }
+    func pullRequest(viewer: String, isRequest: Bool) -> PullRequest {
+        let rollup = commits?.nodes.last?.commit.statusCheckRollup
+        var requestedAt: Date?
+        if isRequest, let timelineItems {
+            let events = timelineItems.nodes.compactMap(\.value).map {
+                ReviewRequests.Event(at: $0.createdAt, reviewer: $0.requestedReviewer?.reviewer)
+            }
+            // Nobody visible still requested (reviewers the token can't see) is as good as not knowing.
+            let pending = reviewRequests.map { Set($0.nodes.compactMap { $0.value?.requestedReviewer?.reviewer }) }
+                .flatMap { $0.isEmpty ? nil : $0 }
+            requestedAt = ReviewRequests.requestedAt(events: events, pending: pending, viewer: viewer)
+        }
         return PullRequest(
             number: number,
             title: title,
@@ -318,7 +453,7 @@ private struct PRNode: Decodable {
             checks: rollup?.contexts.nodes.compactMap { $0.value?.check } ?? [],
             checkCount: rollup?.contexts.totalCount ?? 0,
             rollupState: rollup?.state,
-            reviewRequestedAt: (mine ?? events.last)?.createdAt,
+            reviewRequestedAt: requestedAt,
             headSHA: headRefOid,
             headRefName: headRefName
         )

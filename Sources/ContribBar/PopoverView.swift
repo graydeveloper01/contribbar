@@ -153,7 +153,7 @@ struct PopoverView: View {
 
     private var subtitle: String? {
         if showsWork {
-            if work.availability.needsSetup { return "Not connected yet" }
+            if workNeedsSetup { return "Not connected yet" }
             guard work.availability.isReady, work.lastUpdated != nil else { return nil }
             if workTab == .ci, work.ciRuns != nil { return work.ciSummary(repository: nil, now: .now).subtitle }
             return work.summary
@@ -161,14 +161,14 @@ struct PopoverView: View {
         return store.snapshot.map { "\($0.totalContributions.formatted()) contributions in the last year" }
     }
 
-    /// Tooltip for the disabled Work button, naming whichever setting shows the other account.
+    /// Tooltip for the disabled Work button, naming whatever shows the other account.
     private var workDisabledReason: String? {
         guard case .accountMismatch(let login) = work.availability else { return nil }
-        let fix = store.username != nil
-            ? "Clear the username in Settings to turn them on."
-            : "Remove the saved token in Settings to turn them on."
-        return "Pull requests, CI and deploys use your GitHub CLI account (@\(login)). \(fix)"
+        return WorkAvailability.mismatchReason(ghLogin: login, username: store.username, tokenSource: store.tokenSource)
     }
+
+    /// The checklist: gh isn't set up, or didn't answer.
+    private var workNeedsSetup: Bool { work.availability.needsSetup || work.ghTimedOutPath != nil }
 
     private var header: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -192,7 +192,7 @@ struct PopoverView: View {
             let loading = showsWork ? work.isLoading : store.isLoading
             Button {
                 if showsWork {
-                    work.availability.needsSetup ? work.checkAgain() : work.pollNow()
+                    workNeedsSetup ? work.checkAgain() : work.pollNow()
                 } else {
                     Task { await store.refresh() }
                 }
@@ -255,7 +255,9 @@ struct PopoverView: View {
     private var workFooter: some View {
         HStack(spacing: 8) {
             Group {
-                if work.availability.needsSetup {
+                if work.ghTimedOutPath != nil {
+                    Text("GitHub CLI didn't respond, check again.")
+                } else if work.availability.needsSetup {
                     Text("Step 1 failing? [Install GitHub CLI](https://cli.github.com)")
                 } else if let error = work.errorMessage, work.lastUpdated != nil {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -265,7 +267,13 @@ struct PopoverView: View {
                     Text("Refreshing…")
                 } else if let updated = work.lastUpdated {
                     let time = updated.formatted(date: .omitted, time: .shortened)
-                    Text(work.isAnythingRunning ? "Updated \(time) · every 20 s while CI runs" : "Updated \(time)")
+                    if let warning = work.partialWarning {
+                        // Not an error: everything else is current, and the missing parts show their last known state.
+                        Label("Updated \(time) · some items couldn't load", systemImage: "exclamationmark.circle")
+                            .help(warning)
+                    } else {
+                        Text(work.isAnythingRunning ? "Updated \(time) · every 20 s while CI runs" : "Updated \(time)")
+                    }
                 }
             }
             .font(.callout)
@@ -274,7 +282,7 @@ struct PopoverView: View {
 
             Spacer()
 
-            if !work.availability.needsSetup {
+            if !workNeedsSetup {
                 Button {
                     NSWorkspace.shared.open(URL(string: "https://github.com/pulls")!)
                 } label: {

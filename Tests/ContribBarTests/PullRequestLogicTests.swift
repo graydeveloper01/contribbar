@@ -136,8 +136,8 @@ private func pr(
         #expect(PRSections.make(lists, filters: f, chosenRepos: ["Other/Repo"]).yours.map(\.number) == [3])
     }
 
-    @Test func persistence() throws {
-        let defaults = try #require(UserDefaults(suiteName: "ContribBarTests.\(UUID().uuidString)"))
+    @Test func persistence() {
+        let defaults = MemoryDefaults()
         #expect(PRFilters.load(from: defaults) == .defaults)
         var f = PRFilters.defaults
         f.involves = true
@@ -194,4 +194,19 @@ private func pr(
         #expect(RelativeAge.string(from: now.addingTimeInterval(-26 * 3600), now: now) == "1 day ago")
         #expect(RelativeAge.string(from: now.addingTimeInterval(-50 * 3600), now: now) == "2 days ago")
     }
+}
+
+/// UserDefaults kept in memory, so tests never create `ContribBarTests.*` domains on disk (cfprefsd writes
+/// a removed suite back out asynchronously, so removing one in teardown still left files behind).
+final class MemoryDefaults: UserDefaults, @unchecked Sendable {
+    private var values: [String: Any] = [:]
+
+    init() { super.init(suiteName: nil)! }
+
+    override func object(forKey key: String) -> Any? { values[key] }
+    override func set(_ value: Any?, forKey key: String) { values[key] = value }
+    override func removeObject(forKey key: String) { values[key] = nil }
+    override func data(forKey key: String) -> Data? { values[key] as? Data }
+    override func stringArray(forKey key: String) -> [String]? { values[key] as? [String] }
+    override func dictionary(forKey key: String) -> [String: Any]? { values[key] as? [String: Any] }
 }

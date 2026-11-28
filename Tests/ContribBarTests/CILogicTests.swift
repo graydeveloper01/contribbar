@@ -176,16 +176,14 @@ private func job(_ name: String, _ status: String, _ conclusion: String? = nil, 
         #expect(ChosenRepos.defaultChoice(many, now: now).count == ChosenRepos.defaultLimit)
     }
 
-    @Test func savedOnlyAfterEditing() throws {
-        let defaults = try #require(UserDefaults(suiteName: "ContribBarTests.chosen"))
-        defaults.removePersistentDomain(forName: "ContribBarTests.chosen")
+    @Test func savedOnlyAfterEditing() {
+        let defaults = MemoryDefaults()
         #expect(ChosenRepos.saved(in: defaults) == nil)
         ChosenRepos.save([], branches: [:], to: defaults)
         #expect(ChosenRepos.saved(in: defaults) == [])  // an emptied list stays empty, not the default
         ChosenRepos.save(["a/b"], branches: ["a/b": "trunk"], to: defaults)
         #expect(ChosenRepos.saved(in: defaults) == ["a/b"])
         #expect(ChosenRepos.savedBranches(in: defaults) == ["a/b": "trunk"])
-        defaults.removePersistentDomain(forName: "ContribBarTests.chosen")
     }
 
     @Test func compactAge() {

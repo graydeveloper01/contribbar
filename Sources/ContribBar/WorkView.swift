@@ -7,7 +7,7 @@ struct WorkView: View {
     @AppStorage(WorkTab.key) private var tab: WorkTab = .pullRequests
 
     var body: some View {
-        if work.availability.needsSetup {
+        if work.availability.needsSetup || work.ghTimedOutPath != nil {
             WorkLockedView()
         } else {
             VStack(alignment: .leading, spacing: 14) {
@@ -113,6 +113,8 @@ struct ModeSwitch: View {
 /// failed › running › passed › none, as an icon.
 struct CIStatusIcon: View {
     let status: CIStatus
+    /// Running, but nothing is executing yet (queued, waiting, stuck): a still ring instead of a spinner.
+    var queued = false
     var size: CGFloat = 16
 
     var body: some View {
@@ -122,6 +124,10 @@ struct CIStatusIcon: View {
                 Image(systemName: "xmark.circle.fill")
                     .foregroundStyle(.white, StatusTone.failure.fill)
                     .accessibilityLabel("Checks failed")
+            case .running where queued:
+                PendingRing(color: StatusTone.running.fill)
+                    .padding(size / 8)
+                    .accessibilityLabel("Checks queued")
             case .running:
                 RunningRing(color: StatusTone.running.fill)
                     .padding(size / 8)
@@ -138,6 +144,21 @@ struct CIStatusIcon: View {
         }
         .font(.system(size: size))
         .frame(width: size, height: size)
+    }
+}
+
+/// The spinner at rest, its arc faint: like the menu bar's queued dot.
+struct PendingRing: View {
+    let color: Color
+
+    var body: some View {
+        ZStack {
+            Circle().stroke(color.opacity(0.28), lineWidth: 2)
+            Circle()
+                .trim(from: 0, to: 0.25)
+                .stroke(color.opacity(0.6), style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+        }
     }
 }
 

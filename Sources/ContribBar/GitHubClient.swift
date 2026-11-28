@@ -32,10 +32,28 @@ struct GitHubClient {
         case ClientError.api(let message):
             let lowered = message.lowercased()
             return lowered.contains("timeout") || lowered.contains("timed out") || lowered.contains("something went wrong")
-        case let error as URLError: return [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(error.code)
+        case let error as URLError:
+            return [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet, .dataNotAllowed]
+                .contains(error.code)
         default: return false
         }
     }
+
+    /// The network isn't there (yet): just woke, or launched at login before Wi-Fi joined. Worth trying again
+    /// in a few seconds rather than at the next regular refresh.
+    static func isOffline(_ error: Error) -> Bool {
+        guard let error = error as? URLError else { return false }
+        return [.notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .cannotFindHost, .dnsLookupFailed,
+                .cannotConnectToHost, .timedOut, .internationalRoamingOff].contains(error.code)
+    }
+
+    /// 10 s, 20 s, 40 s… up to 5 minutes.
+    static func offlineRetryDelay(attempt: Int) -> Duration {
+        .seconds(min(10 << min(max(attempt, 0), 5), 300))
+    }
+
+    /// How long to wait after waking before refreshing.
+    static let wakeDelay: Duration = .seconds(3)
 
     /// `root` is either `viewer` (the token's own account) or `user(login: $login)`.
     private static func query(root: String, declaresLogin: Bool) -> String {

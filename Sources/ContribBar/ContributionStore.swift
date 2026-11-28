@@ -24,6 +24,9 @@ final class ContributionStore: ObservableObject {
     private static let refreshInterval: Duration = .seconds(10 * 60)
     private var loop: Task<Void, Never>?
     private var wakeObserver: NSObjectProtocol?
+    /// A sooner refresh while the network is down (just woke, or launched at login before Wi-Fi joined).
+    private var offlineRetry: Task<Void, Never>?
+    private var offlineAttempts = 0
 
     init() {
         username = UserDefaults.standard.string(forKey: Self.usernameKey)
@@ -36,7 +39,11 @@ final class ContributionStore: ObservableObject {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in await self?.refresh() }
+            // The network is rarely back the moment the Mac wakes.
+            Task { @MainActor in
+                try? await Task.sleep(for: GitHubClient.wakeDelay)
+                await self?.refresh()
+            }
         }
     }
 
@@ -53,7 +60,7 @@ final class ContributionStore: ObservableObject {
         isLoading = true
         defer { isLoading = false }
 
-        let resolved = await Task.detached(priority: .userInitiated) { TokenStore.resolve() }.value
+        let resolved = await Task.detached(priority: .userInitiated) { await TokenStore.resolve() }.value
         tokenSource = resolved?.source
 
         do {
@@ -77,8 +84,28 @@ final class ContributionStore: ObservableObject {
                 return
             }
             errorMessage = nil
+            retrySoonIfOffline(nil)
         } catch {
             errorMessage = error.localizedDescription
+            retrySoonIfOffline(error)
+        }
+    }
+
+    /// Offline errors get another try in ~10 s (backing off) instead of at the next 10-minute refresh.
+    private func retrySoonIfOffline(_ error: Error?) {
+        offlineRetry?.cancel()
+        offlineRetry = nil
+        guard let error, GitHubClient.isOffline(error) else {
+            offlineAttempts = 0
+            return
+        }
+        let delay = GitHubClient.offlineRetryDelay(attempt: offlineAttempts)
+        offlineAttempts += 1
+        offlineRetry = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            offlineRetry = nil  // so the refresh below doesn't cancel the task it runs in
+            await refresh()
         }
     }
 
