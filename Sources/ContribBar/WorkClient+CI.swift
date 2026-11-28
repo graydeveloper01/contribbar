@@ -71,12 +71,12 @@ extension WorkClient {
 
 // MARK: - Payloads
 
-private struct RunsPage: Decodable, Sendable {
+struct RunsPage: Decodable, Sendable {
     let workflowRuns: [RunPayload]
     enum CodingKeys: String, CodingKey { case workflowRuns = "workflow_runs" }
 }
 
-private struct RunPayload: Decodable, Sendable {
+struct RunPayload: Decodable, Sendable {
     struct Repository: Decodable, Sendable {
         let fullName: String
         enum CodingKeys: String, CodingKey { case fullName = "full_name" }
@@ -95,9 +95,10 @@ private struct RunPayload: Decodable, Sendable {
     let updatedAt: Date
     let htmlUrl: URL
     let repository: Repository
+    let path: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, status, conclusion, repository
+        case id, name, status, conclusion, repository, path
         case runAttempt = "run_attempt"
         case workflowId = "workflow_id"
         case headBranch = "head_branch"
@@ -123,7 +124,8 @@ private struct RunPayload: Decodable, Sendable {
             startedAt: runStartedAt ?? createdAt,
             updatedAt: updatedAt,
             url: htmlUrl,
-            pullRequest: pullRequest
+            pullRequest: pullRequest,
+            workflowPath: path
         )
     }
 }

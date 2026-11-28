@@ -23,19 +23,22 @@ struct WorkMenuBarState: Equatable {
         }
     }
 
-    /// A run that counts toward the countdown. Deploys (phase 3) join CI runs here.
+    /// A run that counts toward the countdown: a CI run, or a deploy.
     struct InFlight: Equatable, Sendable {
         enum Kind: Sendable { case ci, deploy }
 
         let kind: Kind
         let startedAt: Date
         let typical: TimeInterval?
+        /// A deploy's environment, for the tooltip: "deploy to production".
+        var environment: String? = nil
     }
 
     struct Countdown: Equatable {
         let kind: InFlight.Kind
         /// Seconds left; negative once past the usual time.
         let remaining: TimeInterval
+        var environment: String? = nil
 
         var isLate: Bool { remaining < 0 }
         /// "0:53", or "1m over" once late.
@@ -51,8 +54,10 @@ struct WorkMenuBarState: Equatable {
     var countdown: Countdown?
     /// Runs in progress besides the countdown's.
     var others = 0
-    /// Reviews (and, in phase 3, deploy approvals) waiting on you.
+    /// Reviews and deploy approvals waiting on you.
     var needsYou = 0
+    /// The deploy approvals among them.
+    var approvals = 0
 
     var hasSpinner: Bool { dots.contains { $0.status == .running } }
     /// Needs a timer: spinning dots, or a countdown ticking.
@@ -62,9 +67,10 @@ struct WorkMenuBarState: Equatable {
     ///   - yours: your open PRs, already filtered.
     ///   - inFlight: live CI runs (and deploys) on your PRs and chosen repos: executing and recently started.
     ///     Queued, waiting and stuck runs aren't counted.
+    ///   - needsYou: reviews waiting on you; `approvals`: deploys only you (among others) can approve.
     ///   - finished: when each PR's checks last stopped running.
     static func make(
-        yours: [PullRequest], inFlight: [InFlight], needsYou: Int, finished: [URL: Date], now: Date
+        yours: [PullRequest], inFlight: [InFlight], needsYou: Int, approvals: Int = 0, finished: [URL: Date], now: Date
     ) -> WorkMenuBarState {
         let all = yours.map { pr in
             let status = Dot.status(of: pr, now: now)
@@ -79,7 +85,7 @@ struct WorkMenuBarState: Equatable {
         // The soonest to finish: on-time runs before late ones, which before ones with no estimate.
         let timed = inFlight.compactMap { run -> Countdown? in
             guard let typical = run.typical, typical > 0 else { return nil }
-            return Countdown(kind: run.kind, remaining: typical - now.timeIntervalSince(run.startedAt))
+            return Countdown(kind: run.kind, remaining: typical - now.timeIntervalSince(run.startedAt), environment: run.environment)
         }
         let countdown = timed.filter { !$0.isLate }.min { $0.remaining < $1.remaining }
             ?? timed.max { $0.remaining < $1.remaining }  // all late: the least late
@@ -88,7 +94,8 @@ struct WorkMenuBarState: Equatable {
             pullRequestCount: yours.count,
             countdown: countdown,
             others: inFlight.count - (countdown == nil ? 0 : 1),
-            needsYou: needsYou
+            needsYou: needsYou + approvals,
+            approvals: approvals
         )
     }
 
@@ -116,14 +123,17 @@ struct WorkMenuBarState: Equatable {
             text += passed == 1 ? ", checks passed" : ", all checks passed"
         }
         if let countdown {
-            let what = countdown.kind == .deploy ? "deploy " : ""
+            // "deploy to production, about 40 seconds left"
+            let what = countdown.kind == .deploy ? "deploy\(countdown.environment.map { " to \($0)" } ?? ""), " : ""
             text += countdown.isLate
                 ? " (\(what)running \(Self.spoken(-countdown.remaining)) over its usual time)"
                 : " (\(what)about \(Self.spoken(countdown.remaining)) left)"
         }
         text += "."
         if others > 0 { text += others == 1 ? " 1 more run in progress." : " \(others) more runs in progress." }
-        if needsYou > 0 { text += " \(needsYou) waiting on you." }
+        let reviews = needsYou - approvals
+        if reviews > 0 { text += " \(reviews) waiting on you." }
+        if approvals > 0 { text += approvals == 1 ? " 1 deploy waiting for your approval." : " \(approvals) deploys waiting for your approval." }
         return text
     }
 
@@ -152,7 +162,7 @@ enum ContributionsGlyph: Equatable {
     var summary: String {
         switch self {
         case .failed: "Checks failed on one of your pull requests."
-        case .needsYou: "A review is waiting on you."
+        case .needsYou: "A review or deploy approval is waiting on you."
         case .running: "CI is running."
         case .ready: "A pull request is ready to merge."
         }

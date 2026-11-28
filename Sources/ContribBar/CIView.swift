@@ -261,7 +261,7 @@ private struct CIRunRow: View {
 }
 
 /// A 4pt track with the estimated progress; diagonal stripes once a run is past its usual time.
-private struct ProgressBar: View {
+struct ProgressBar: View {
     let fraction: Double
     let striped: Bool
 

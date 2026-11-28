@@ -3,7 +3,7 @@ import Combine
 import os
 import SwiftUI
 
-/// State for the Work section: whether it's available (via the GitHub CLI), pull requests, CI runs and chosen repos.
+/// State for the Work section: whether it's available (via the GitHub CLI), pull requests, CI runs, deploys and chosen repos.
 /// Polls on its own loop — fast while something is running, slow otherwise — separate from contributions.
 @MainActor
 final class WorkStore: ObservableObject {
@@ -20,6 +20,11 @@ final class WorkStore: ObservableObject {
     static let estimatesBudget = 6
     /// Runs are looked up for at most this many of your PRs.
     static let pullRequestRunsLimit = 10
+    /// Per refresh: at most this many drift comparisons, and this many deploy runs looked up.
+    static let compareBudget = 6
+    static let deployRunsBudget = 4
+    /// Deploys are watched in at most this many chosen repos (one GraphQL alias each).
+    static let deployReposLimit = 25
 
     @Published private(set) var availability: WorkAvailability = .checking
     @Published private(set) var pullRequests = PullRequestLists()
@@ -34,6 +39,10 @@ final class WorkStore: ObservableObject {
     /// Every watched workflow run (your PRs' head commits and chosen repos' default branches), with jobs
     /// and typical durations attached where known. nil until CI has loaded once.
     @Published private(set) var ciRuns: [CIRun]?
+    /// Every watched repo with deployments, its environments, drift, runs and approvals. nil until loaded once.
+    @Published private(set) var deployRepos: [DeployRepo]?
+    /// Deploys failed to load before any had: the tab says so (later failures keep the data and warn instead).
+    @Published private(set) var deployError: String?
     /// Your repos, for the picker and the default choice.
     @Published private(set) var repoList: RepoList?
     @Published private(set) var isLoadingRepos = false
@@ -87,6 +96,16 @@ final class WorkStore: ObservableObject {
     /// Runs by where they were found, so a target that fails once keeps its previous runs.
     private var runsByTarget: [String: [CIRun]] = [:]
     private var chosenEdited = false
+    /// The last deployments seen per repo, kept when a repo errors.
+    private var deploymentsByRepo: [String: WorkClient.RepoDeployments] = [:]
+    private var approvalsByRepo: [String: [PendingApproval]] = [:]
+    /// How far each deployed commit is behind its branch head; nil value: the comparison can't be made (a commit
+    /// that's gone). Only recomputed when either commit changes.
+    private var drifts: [DriftKey: Int?] = [:]
+    /// Workflow file by run id: a run's workflow never changes, so it's looked up once.
+    private var workflowFiles: [Int: String] = [:]
+    /// Deploy runs that no longer exist (deleted, or past retention): not asked for again.
+    private var missingRuns: Set<Int> = []
 
     init(contributions: ContributionStore) {
         self.contributions = contributions
@@ -144,13 +163,24 @@ final class WorkStore: ObservableObject {
         PRSections.make(pullRequests, filters: filters, chosenRepos: chosenRepos)
     }
 
-    /// The single "something is in progress" signal that sets the polling pace: checks or runs executing now
-    /// (or just queued). Waiting, long-queued and stuck ones don't count. Phase 3 adds deploys here.
+    /// The single "something is in progress" signal that sets the polling pace: checks, runs or deploys executing
+    /// now (or just queued). Waiting (for a runner or an approval), long-queued and stuck ones don't count.
     var isAnythingRunning: Bool {
         let now = Date.now
         return sections.yours.contains { !$0.liveChecks(now: now).isEmpty }
             || (ciRuns ?? []).contains { $0.keepsPollingFast(now: now) }
+            || deployEnvironments.contains { $0.keepsPollingFast(now: now) }
     }
+
+    private var deployEnvironments: [DeployEnvironment] { (deployRepos ?? []).flatMap(\.environments) }
+
+    /// The Deploys tab's content, optionally for one repo.
+    func deploySummary(repository: String?) -> DeploySummary {
+        DeploySummary.make(deployRepos ?? [], repository: repository)
+    }
+
+    /// Deploys only you (or you among others) can approve: they count toward "needs you".
+    var approvalsForYou: Int { deployEnvironments.count { $0.phase == .waitingForYou } }
 
     /// The CI tab's content, optionally for one repo.
     func ciSummary(repository: String?, now: Date) -> CISummary {
@@ -164,22 +194,22 @@ final class WorkStore: ObservableObject {
             .min { CISummary.finishOrder($0, now: now) < CISummary.finishOrder($1, now: now) }
     }
 
-    /// Runs that count toward the menu bar's countdown and "+N".
+    /// Runs and deploys that count toward the menu bar's countdown and "+N".
     func inFlight(now: Date) -> [WorkMenuBarState.InFlight] {
-        (ciRuns ?? []).filter { $0.isLive(now: now) }.map { .init(kind: .ci, startedAt: $0.startedAt, typical: $0.typical) }
+        DeployEnvironment.inFlight(ciRuns: ciRuns ?? [], environments: deployEnvironments, now: now)
     }
 
     func menuBarState(now: Date) -> WorkMenuBarState {
         let sections = sections
-        return WorkMenuBarState.make(yours: sections.yours, inFlight: inFlight(now: now),
-                                     needsYou: sections.reviews.count, finished: finishedAt, now: now)
+        return WorkMenuBarState.make(yours: sections.yours, inFlight: inFlight(now: now), needsYou: sections.reviews.count,
+                                     approvals: approvalsForYou, finished: finishedAt, now: now)
     }
 
     /// The glyph after the count in Contributions mode, once Work has data.
     func contributionsGlyph(now: Date) -> ContributionsGlyph? {
         guard showInPanel, availability.isReady, lastUpdated != nil else { return nil }
         let sections = sections
-        return ContributionsGlyph.make(yours: sections.yours, reviews: sections.reviews.count,
+        return ContributionsGlyph.make(yours: sections.yours, reviews: sections.reviews.count + approvalsForYou,
                                        liveRuns: !inFlight(now: now).isEmpty, now: now)
     }
 
@@ -342,6 +372,7 @@ final class WorkStore: ObservableObject {
             try await loadRepos(client, generation: generation)
         }
         warnings += try await fetchCI(client, generation: generation)
+        warnings += try await fetchDeploys(client, generation: generation)
         return warnings
     }
 
@@ -492,6 +523,230 @@ final class WorkStore: ObservableObject {
         }
     }
 
+    // MARK: Deploys
+
+    /// Chosen repos that have deployments (all of them while the repo list is unknown).
+    private func deployTargets() -> [String] {
+        let known = Dictionary((repoList?.repos ?? []).map { ($0.nameWithOwner.lowercased(), $0.hasDeployments) },
+                               uniquingKeysWith: { a, _ in a })
+        return Array(chosenRepos.filter { known[$0.lowercased()] ?? true }.prefix(Self.deployReposLimit))
+    }
+
+    /// One GraphQL request for every repo's deployments, then (each within a budget, and cached) pending approvals,
+    /// drift against the default branch, and the runs behind in-progress deploys. Unchanged REST responses cost
+    /// nothing (ETags). A repo that errors keeps its previous data; returns a warning when something did.
+    private func fetchDeploys(_ client: WorkClient, generation: Int) async throws -> [String] {
+        let now = Date.now
+        let targets = deployTargets()
+        var warnings: [String] = []
+
+        var byRepo: [String: WorkClient.RepoDeployments] = [:]
+        do {
+            let result = try await client.deployments(targets)
+            for repo in targets { byRepo[repo] = result.repos[repo] ?? deploymentsByRepo[repo] }
+            if let error = result.errors.first { warnings.append("Some deploys couldn't be loaded: \(error)") }
+        } catch GitHubClient.ClientError.unauthorized {
+            throw GitHubClient.ClientError.unauthorized
+        } catch {
+            try ensureSameAccount(generation)
+            guard deployRepos != nil else {
+                deployError = Self.message(for: error)
+                return []
+            }
+            for repo in targets { byRepo[repo] = deploymentsByRepo[repo] }
+            warnings.append("Deploys couldn't be loaded: \(Self.message(for: error))")
+        }
+        try ensureSameAccount(generation)
+        deploymentsByRepo = byRepo
+
+        let withDeploys = targets.filter { !(byRepo[$0]?.deployments.isEmpty ?? true) }
+        var environments = Dictionary(uniqueKeysWithValues: withDeploys.map { repo in
+            (repo, Deployment.latestPerEnvironment(byRepo[repo]?.deployments ?? []).map {
+                DeployEnvironment(repository: repo, name: $0.environment, deployment: $0)
+            })
+        })
+
+        let approvals = try await fetchApprovals(client, repos: withDeploys)
+        if let failure = approvals.failure { warnings.append("Some deploy approvals couldn't be loaded: \(Self.message(for: failure))") }
+        try await attachDrift(&environments, client: client, heads: byRepo)
+        try await attachDeployRuns(&environments, client: client, now: now)
+        try ensureSameAccount(generation)
+        approvalsByRepo = approvals.byRepo
+
+        deployRepos = withDeploys.map { repo in
+            var list = environments[repo] ?? []
+            // Newest first, so an environment with two waiting runs shows the latest.
+            for approval in (approvals.byRepo[repo] ?? []).sorted(by: { $0.since > $1.since }) {
+                if let index = list.firstIndex(where: { $0.name.caseInsensitiveCompare(approval.environment) == .orderedSame }) {
+                    if list[index].approval == nil { list[index].approval = approval }
+                } else {
+                    list.append(DeployEnvironment(repository: repo, name: approval.environment, approval: approval,
+                                                  workflowFile: approval.workflowFile))
+                }
+            }
+            return DeployRepo(repository: repo, defaultBranch: byRepo[repo]?.defaultBranch, headSHA: byRepo[repo]?.headSHA,
+                              environments: list)
+        }
+        deployError = nil
+        return warnings
+    }
+
+    /// Waiting runs and their pending deployments, per repo. A repo that fails keeps its previous approvals.
+    private func fetchApprovals(_ client: WorkClient, repos: [String]) async throws -> (byRepo: [String: [PendingApproval]], failure: Error?) {
+        let results = await withTaskGroup(of: (String, Result<[PendingApproval], Error>).self) { group in
+            for repo in repos {
+                group.addTask { (repo, await captured { try await client.pendingApprovals(repository: repo) }) }
+            }
+            var all: [(String, Result<[PendingApproval], Error>)] = []
+            for await result in group { all.append(result) }
+            return all
+        }
+        var byRepo: [String: [PendingApproval]] = [:]
+        var failure: Error?
+        for (repo, result) in results {
+            switch result {
+            case .success(let approvals): byRepo[repo] = approvals
+            case .failure(GitHubClient.ClientError.unauthorized): throw GitHubClient.ClientError.unauthorized
+            // Actions disabled (or not visible to you): nothing can be waiting on you there.
+            case .failure(GitHubClient.ClientError.http(404)): byRepo[repo] = []
+            case .failure(let error):
+                failure = failure ?? error
+                byRepo[repo] = approvalsByRepo[repo] ?? []
+            }
+        }
+        return (byRepo, failure)
+    }
+
+    /// How far each deployed commit is behind its default branch. Cached by (deployed commit, branch head), so it's
+    /// only asked again when either moves; a deploy of the head itself needs no request.
+    private func attachDrift(_ environments: inout [String: [DeployEnvironment]], client: WorkClient,
+                             heads: [String: WorkClient.RepoDeployments]) async throws {
+        var wanted: [DriftKey] = []
+        for (repo, list) in environments {
+            guard let head = heads[repo]?.headSHA else { continue }
+            for environment in list where environment.deployment?.state == .deployed {
+                guard let sha = environment.deployment?.sha, sha != head else { continue }
+                let key = DriftKey(repository: repo, base: sha, head: head)
+                if drifts[key] == nil && !wanted.contains(key) { wanted.append(key) }
+            }
+        }
+        let fetched = await withTaskGroup(of: (DriftKey, Result<Int, Error>).self) { group in
+            for key in wanted.prefix(Self.compareBudget) {
+                group.addTask { (key, await captured { try await client.aheadBy(repository: key.repository, base: key.base, head: key.head) }) }
+            }
+            var all: [(DriftKey, Result<Int, Error>)] = []
+            for await result in group { all.append(result) }
+            return all
+        }
+        for (key, result) in fetched {
+            switch result {
+            case .success(let ahead): drifts[key] = .some(ahead)
+            case .failure(GitHubClient.ClientError.unauthorized): throw GitHubClient.ClientError.unauthorized
+            // The deployed commit is gone (force-pushed away) or unrelated: there's no drift to show, ever.
+            case .failure(GitHubClient.ClientError.http(404)), .failure(GitHubClient.ClientError.http(422)): drifts[key] = .some(nil)
+            case .failure: break  // try again next refresh
+            }
+        }
+        // Only the current pairs are worth keeping.
+        var current = Set<DriftKey>()
+        for (repo, list) in environments {
+            guard let head = heads[repo]?.headSHA else { continue }
+            for index in list.indices where list[index].deployment?.state == .deployed {
+                guard let sha = list[index].deployment?.sha else { continue }
+                if sha == head {
+                    environments[repo]?[index].aheadBy = 0
+                    continue
+                }
+                let key = DriftKey(repository: repo, base: sha, head: head)
+                current.insert(key)
+                environments[repo]?[index].aheadBy = drifts[key] ?? nil
+            }
+        }
+        drifts = drifts.filter { current.contains($0.key) }
+    }
+
+    /// The run behind each in-progress deploy (for its estimate and current step), and each deploy's workflow file.
+    /// Runs already loaded for CI are reused; the rest are fetched, in-progress ones first, within a budget.
+    private func attachDeployRuns(_ environments: inout [String: [DeployEnvironment]], client: WorkClient, now: Date) async throws {
+        let ciByID = Dictionary((ciRuns ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var live: [(repo: String, id: Int)] = []
+        var unnamed: [(repo: String, id: Int)] = []
+        for (repo, list) in environments {
+            for environment in list {
+                guard let id = environment.deployment?.runID else { continue }
+                if environment.deployment?.state == .inProgress, ciByID[id] == nil {
+                    live.append((repo, id))
+                } else if workflowFiles[id] == nil, ciByID[id]?.workflowPath == nil, !missingRuns.contains(id) {
+                    unnamed.append((repo, id))
+                }
+            }
+        }
+        let wanted = Array((live + unnamed).prefix(Self.deployRunsBudget))
+        let liveIDs = Set(live.map(\.id))
+
+        let fetched = await withTaskGroup(of: (Int, Result<CIRun?, Error>).self) { group in
+            for (repo, id) in wanted {
+                group.addTask {
+                    let result = await captured { () async throws -> CIRun? in
+                        guard var run = try await client.run(repository: repo, id: id) else { return nil }
+                        if liveIDs.contains(id), run.state == .running {
+                            run.jobs = CIJobSummary.make(try await client.jobs(repository: repo, runID: id))
+                        }
+                        return run
+                    }
+                    return (id, result)
+                }
+            }
+            var all: [Int: Result<CIRun?, Error>] = [:]
+            for await (id, result) in group { all[id] = result }
+            return all
+        }
+        var runs = ciByID
+        for (id, result) in fetched {
+            switch result {
+            case .success(let run): if let run { runs[id] = run }
+            case .failure(GitHubClient.ClientError.unauthorized): throw GitHubClient.ClientError.unauthorized
+            case .failure(GitHubClient.ClientError.http(404)): missingRuns.insert(id)
+            case .failure: break  // the row shows without its estimate this time
+            }
+        }
+
+        // Typical durations for deploy runs CI hasn't already estimated, from the same hourly cache.
+        let workflows = Set(fetched.keys.compactMap { runs[$0] }.filter { $0.state == .running }.map(\.workflow))
+        let due = workflows.filter { typicals[$0].map { now.timeIntervalSince($0.fetchedAt) > 3600 } ?? true }
+        let typicalResults = await withTaskGroup(of: (WorkflowKey, Result<TimeInterval?, Error>).self) { group in
+            for workflow in due.prefix(Self.estimatesBudget) {
+                group.addTask { (workflow, await captured { try await client.typicalDuration(workflow) }) }
+            }
+            var all: [(WorkflowKey, Result<TimeInterval?, Error>)] = []
+            for await result in group { all.append(result) }
+            return all
+        }
+        for (workflow, result) in typicalResults {
+            switch result {
+            case .success(let value): typicals[workflow] = (value, now)
+            case .failure(GitHubClient.ClientError.unauthorized): throw GitHubClient.ClientError.unauthorized
+            case .failure: break
+            }
+        }
+
+        var referenced = Set<Int>()
+        for (repo, list) in environments {
+            for index in list.indices {
+                guard let id = list[index].deployment?.runID else { continue }
+                referenced.insert(id)
+                if var run = runs[id] {
+                    if run.typical == nil { run.typical = typicals[run.workflow]?.value }
+                    if let file = Deployment.workflowFile(run.workflowPath) { workflowFiles[id] = file }
+                    if list[index].deployment?.state == .inProgress { environments[repo]?[index].run = run }
+                }
+                environments[repo]?[index].workflowFile = workflowFiles[id]
+            }
+        }
+        workflowFiles = workflowFiles.filter { referenced.contains($0.key) }
+        missingRuns.formIntersection(referenced)
+    }
+
     // MARK: Chosen repos
 
     private func branch(for repo: String) -> String? {
@@ -596,6 +851,13 @@ final class WorkStore: ObservableObject {
         finishedJobs = [:]
         runningJobs = [:]
         typicals = [:]
+        deployRepos = nil
+        deployError = nil
+        deploymentsByRepo = [:]
+        approvalsByRepo = [:]
+        drifts = [:]
+        workflowFiles = [:]
+        missingRuns = []
         restCache.removeAll()
         updateChosen()
     }
@@ -614,6 +876,7 @@ final class WorkStore: ObservableObject {
         pullRequests = DemoData.pullRequests(now: now)
         ciRuns = DemoData.ciRuns(now: now)
         repoList = DemoData.repos(now: now)
+        deployRepos = DemoData.deploys(now: now)
         chosenRepos = ["acme/api", "acme/web", "mona/contribbar"]
         chosenAreCustom = true
         lastUpdated = now
@@ -731,5 +994,53 @@ extension DemoData {
         ]
         repos += (1...140).map { repo("acme/service-\($0)", Double(20 + $0) * day, actions: $0.isMultiple(of: 3)) }
         return RepoList(repos: repos, totalCount: 147, fetchedAt: now)
+    }
+}
+
+/// Deploys matching `Deploys.dc.html`. The staging deploy finishes before the CI tab's running PR build,
+/// so the menu bar shows the deploy's ⇡ countdown.
+extension DemoData {
+    static func deploys(now: Date) -> [DeployRepo] {
+        func ago(_ seconds: Double) -> Date { now.addingTimeInterval(-seconds) }
+        func log(_ repo: String, _ run: Int) -> URL { URL(string: "https://github.com/\(repo)/actions/runs/\(run)/job/\(run * 10)")! }
+        func deployment(_ environment: String, _ sha: String, _ state: Deployment.State, created: Double, status: Double? = nil,
+                        by creator: String, run: Int, repo: String) -> Deployment {
+            Deployment(environment: environment, sha: sha, createdAt: ago(created), creator: creator, state: state,
+                       statusAt: status.map(ago), logURL: log(repo, run))
+        }
+        let apiHead = "9d1e0aa4c27b", webHead = "7c2e1195d0aa"
+
+        let stagingRun = CIRun(
+            id: 951, attempt: 1, repository: "acme/api", workflowID: 9, workflowName: "Deploy staging", branch: "main",
+            headSHA: apiHead, state: .running, createdAt: ago(85), startedAt: ago(80), updatedAt: now,
+            url: URL(string: "https://github.com/acme/api/actions/runs/951")!,
+            jobs: CIJobSummary(jobName: "deploy", stepName: "migrate", stepIndex: 4, stepCount: 6), typical: 120,
+            workflowPath: ".github/workflows/deploy-staging.yml"
+        )
+        let api = DeployRepo(repository: "acme/api", defaultBranch: "main", headSHA: apiHead, environments: [
+            DeployEnvironment(repository: "acme/api", name: "production",
+                              deployment: deployment("production", "a3f9c21e0b44", .deployed, created: 2 * 3600 + 300,
+                                                     status: 2 * 3600, by: "mona", run: 950, repo: "acme/api"),
+                              aheadBy: 6, workflowFile: "release.yml"),
+            DeployEnvironment(repository: "acme/api", name: "staging",
+                              deployment: deployment("staging", apiHead, .inProgress, created: 85, status: 80, by: "mona",
+                                                     run: 951, repo: "acme/api"),
+                              run: stagingRun, workflowFile: "deploy-staging.yml"),
+        ])
+        let web = DeployRepo(repository: "acme/web", defaultBranch: "main", headSHA: webHead, environments: [
+            DeployEnvironment(repository: "acme/web", name: "production",
+                              deployment: deployment("production", webHead, .waiting, created: 14 * 60, by: "mona", run: 960,
+                                                     repo: "acme/web"),
+                              approval: PendingApproval(environment: "production", runID: 960,
+                                                        runURL: URL(string: "https://github.com/acme/web/actions/runs/960")!,
+                                                        sha: webHead, workflowFile: "release.yml", since: ago(14 * 60),
+                                                        canApprove: true, reviewers: ["@mona", "acme/release"]),
+                              workflowFile: "release.yml"),
+            DeployEnvironment(repository: "acme/web", name: "preview",
+                              deployment: deployment("preview", webHead, .deployed, created: 23 * 60, status: 22 * 60,
+                                                     by: "lena", run: 961, repo: "acme/web"),
+                              aheadBy: 0, workflowFile: "preview.yml"),
+        ])
+        return [api, web]
     }
 }

@@ -100,7 +100,10 @@ struct PopoverView: View {
                     }
                     .scrollBounceBehavior(.basedOnSize)
                 } else if showsWork {
-                    WorkView()
+                    WorkView {
+                        showingSettings = true
+                        choosingRepos = true
+                    }
                 } else {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 12) {
@@ -156,6 +159,7 @@ struct PopoverView: View {
             if workNeedsSetup { return "Not connected yet" }
             guard work.availability.isReady, work.lastUpdated != nil else { return nil }
             if workTab == .ci, work.ciRuns != nil { return work.ciSummary(repository: nil, now: .now).subtitle }
+            if workTab == .deploys, let repos = work.deployRepos, !repos.isEmpty { return work.deploySummary(repository: nil).subtitle }
             return work.summary
         }
         return store.snapshot.map { "\($0.totalContributions.formatted()) contributions in the last year" }
@@ -271,6 +275,8 @@ struct PopoverView: View {
                         // Not an error: everything else is current, and the missing parts show their last known state.
                         Label("Updated \(time) · some items couldn't load", systemImage: "exclamationmark.circle")
                             .help(warning)
+                    } else if workTab == .deploys, let repos = work.deployRepos {
+                        Text(repos.count == 1 ? "Updated \(time) · 1 watched repo" : "Updated \(time) · \(repos.count) watched repos")
                     } else {
                         Text(work.isAnythingRunning ? "Updated \(time) · every 20 s while CI runs" : "Updated \(time)")
                     }
