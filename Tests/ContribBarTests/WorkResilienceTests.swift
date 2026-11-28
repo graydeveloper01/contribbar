@@ -220,7 +220,7 @@ private let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
 
     @Test func requestFragmentsOnlyOnRequestSearches() {
         let query = WorkClient.pullRequestsQuery(includeInvolved: true)
-        #expect(query.contains(#"direct: search(type: ISSUE, first: 50, query: "is:open is:pr archived:false user-review-requested:@me") { nodes { ...PR ...Requests } }"#))
+        #expect(query.contains(#"direct: search(type: ISSUE, first: 50, query: "is:open is:pr archived:false user-review-requested:@me sort:updated-desc") { nodes { ...PR ...Requests } }"#))
         #expect(query.contains(#"authored: search(type: ISSUE, first: 50, query: "is:open is:pr archived:false author:@me") { nodes { ...PR } }"#))
         #expect(query.contains("... on Team { combinedSlug }"))
     }

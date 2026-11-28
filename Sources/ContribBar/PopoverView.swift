@@ -263,6 +263,10 @@ struct PopoverView: View {
                     Text("GitHub CLI didn't respond, check again.")
                 } else if work.availability.needsSetup {
                     Text("Step 1 failing? [Install GitHub CLI](https://cli.github.com)")
+                } else if let note = work.rateLimitNote, work.lastUpdated != nil {
+                    // Not an error: GitHub asked for a pause, and polling resumes on its own.
+                    Label(note, systemImage: "hourglass")
+                        .help("GitHub asked ContribBar to slow down. What's shown is from the last refresh.")
                 } else if let error = work.errorMessage, work.lastUpdated != nil {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
@@ -337,7 +341,7 @@ struct PopoverView: View {
             if let login = store.snapshot?.login,
                let url = URL(string: "https://github.com/\(login)") {
                 Button {
-                    NSWorkspace.shared.open(url)
+                    WebLink.open(url)
                 } label: {
                     Label("GitHub Profile", systemImage: "arrow.up.right")
                 }

@@ -7,9 +7,11 @@ private let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
 private func pr(_ number: Int, repo: String = "mona/contribbar", ci: CIStatus = .passed, decision: ReviewDecision? = .reviewRequired,
                 sha: String = "abc1234", checks: Int = 9, failed: Int = 0, draft: Bool = false) -> WorkSnapshot.PR {
     let chip = ReviewChip.of(isDraft: draft, decision: decision, mergeable: .mergeable, ci: ci)
-    return WorkSnapshot.PR(id: URL(string: "https://github.com/\(repo)/pull/\(number)")!, repository: repo, number: number,
-                           title: "PR \(number)", headSHA: sha, ci: ci, chip: chip, reviewDecision: decision,
-                           failedChecks: failed, checkCount: checks)
+    var pr = WorkSnapshot.PR(id: URL(string: "https://github.com/\(repo)/pull/\(number)")!, repository: repo, number: number,
+                             title: "PR \(number)", headSHA: sha, ci: ci, chip: chip, reviewDecision: decision,
+                             failedChecks: failed, checkCount: checks)
+    pr.mergeable = .mergeable
+    return pr
 }
 
 private func request(_ number: Int, team: Bool = false, author: String? = "lena", at: TimeInterval = 600) -> WorkSnapshot.ReviewRequest {

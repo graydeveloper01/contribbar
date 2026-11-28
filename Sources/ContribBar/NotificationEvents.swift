@@ -75,6 +75,18 @@ struct WorkSnapshot: Equatable, Sendable {
         var failureURL: URL?
         /// The first failing check's name, when there's no job to name.
         var firstFailedCheck: String?
+        /// The failed run and its attempt ("123/2"), so a re-run that fails again is news.
+        var failedRun: String?
+        /// GitHub computes it lazily, so UNKNOWN comes and goes; the tracker carries the last known value over it.
+        var mergeable: Mergeable = .unknown
+        /// Its checks never loaded: a change from here is the first look, not a transition.
+        var checksIncomplete = false
+
+        /// Whether it was ready to merge; nil while its mergeability is unknown (no information).
+        var isReadyToMerge: Bool? {
+            guard mergeable != .unknown else { return nil }
+            return ReviewChip.of(isDraft: chip == .draft, decision: reviewDecision, mergeable: mergeable, ci: ci) == .readyToMerge
+        }
     }
 
     struct ReviewRequest: Equatable, Sendable {
@@ -108,14 +120,21 @@ struct WorkSnapshot: Equatable, Sendable {
     var reviewRequests: [ReviewRequest] = []
     /// Per watched repo; nil until deploys have loaded once.
     var deploys: [String: [Environment]]?
+    /// Repos whose pending approvals never loaded: "none waiting" there is a guess.
+    var incompleteApprovals: Set<String> = []
+    /// When the poll was made.
+    var takenAt: Date?
 
     /// Builds one from the store's state. `yours` is what the Pull Requests tab shows (so its filters apply);
     /// review requests come from the raw lists, so turning the team filter on doesn't make them all look new.
-    static func make(yours: [PullRequest], lists: PullRequestLists, ciRuns: [CIRun]?, deployRepos: [DeployRepo]?) -> WorkSnapshot {
+    static func make(yours: [PullRequest], lists: PullRequestLists, ciRuns: [CIRun]?, deployRepos: [DeployRepo]?,
+                     takenAt: Date? = nil) -> WorkSnapshot {
         let prs = yours.map { pr in
             var item = PR(id: pr.id, repository: pr.repository, number: pr.number, title: pr.title, headSHA: pr.headSHA,
                           ci: pr.ci, chip: pr.chip, reviewDecision: pr.reviewDecision, failedChecks: pr.failedChecks.count,
                           checkCount: pr.checkCount)
+            item.mergeable = pr.mergeable
+            item.checksIncomplete = pr.checksIncomplete
             item.firstFailedCheck = pr.failedChecks.first?.name
             item.failureURL = pr.failingLogURL
             // The newest failed run on this PR, preferring its current commit.
@@ -124,6 +143,7 @@ struct WorkSnapshot: Equatable, Sendable {
                 .sorted { ($0.headSHA == pr.headSHA ? 1 : 0, $0.updatedAt) > ($1.headSHA == pr.headSHA ? 1 : 0, $1.updatedAt) }
                 .first
             if let failed {
+                item.failedRun = "\(failed.id)/\(failed.attempt)"
                 item.failedJob = failed.jobs?.jobName
                 item.failedStep = failed.jobs?.stepName
                 item.failureURL = failed.jobs?.logURL ?? failed.url
@@ -154,7 +174,19 @@ struct WorkSnapshot: Equatable, Sendable {
                 })
             }, uniquingKeysWith: { a, _ in a })
         }
-        return WorkSnapshot(yours: prs, reviewRequests: requests, deploys: deploys)
+        let incomplete = Set((deployRepos ?? []).filter(\.approvalsIncomplete).map(\.repository))
+        return WorkSnapshot(yours: prs, reviewRequests: requests, deploys: deploys, incompleteApprovals: incomplete, takenAt: takenAt)
+    }
+
+    /// Mergeability GitHub hasn't computed (yet, or again after a push to the base branch) keeps its last known value.
+    func carryingKnownMergeable(from old: WorkSnapshot) -> WorkSnapshot {
+        let known = Dictionary(old.yours.filter { $0.mergeable != .unknown }.map { ($0.id, $0.mergeable) },
+                               uniquingKeysWith: { a, _ in a })
+        var carried = self
+        for index in carried.yours.indices where carried.yours[index].mergeable == .unknown {
+            if let value = known[carried.yours[index].id] { carried.yours[index].mergeable = value }
+        }
+        return carried
     }
 
     /// After a poll with errors, items it couldn't load may be missing. Keeping their previous version means
@@ -202,17 +234,20 @@ enum NotificationEvents {
         var events: [Event] = []
 
         // Your PRs: only changes to ones already seen. A PR that just appeared (newly opened, or shown again by
-        // a filter) is a baseline, not a transition.
+        // a filter) is a baseline, not a transition. So are checks that hadn't loaded before.
         let before = Dictionary(old.yours.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         for pr in new.yours {
             guard let previous = before[pr.id] else { continue }
             let sha = pr.headSHA ?? "-"
-            if pr.ci == .failed && previous.ci != .failed {
-                events.append(Event(kind: .ciFailed, id: "ci-failed:\(pr.repository)#\(pr.number):\(sha)",
+            let checksKnown = !previous.checksIncomplete && !pr.checksIncomplete
+            if checksKnown && pr.ci == .failed && previous.ci != .failed {
+                let run = pr.failedRun.map { ":\($0)" } ?? ""
+                events.append(Event(kind: .ciFailed, id: "ci-failed:\(pr.repository)#\(pr.number):\(sha)\(run)",
                                     title: "CI failed · \(shortName(pr.repository)) #\(pr.number)",
                                     body: ciFailureBody(pr), url: pr.failureURL ?? pr.id))
             }
-            if pr.chip == .readyToMerge && previous.chip != .readyToMerge {
+            // Only from a known "not ready": mergeability GitHub hadn't computed yet says nothing about before.
+            if checksKnown && pr.chip == .readyToMerge && previous.isReadyToMerge == false {
                 let body = switch pr.checkCount {
                 case 0: "It's approved and has no conflicts."
                 case 1: "Its check passed and it's approved."
@@ -229,9 +264,12 @@ enum NotificationEvents {
         }
 
         // Review requests: new in your queue, or newly visible (requested by name after only through a team).
+        // One requested well before the last poll was only missing from it (search results come and go): not new.
         func visible(_ request: WorkSnapshot.ReviewRequest) -> Bool { !request.viaTeam || includeTeamRequests }
         let requestedBefore = Dictionary(old.reviewRequests.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let cutoff = old.takenAt?.addingTimeInterval(-reentryGrace)
         for request in new.reviewRequests where visible(request) && !(requestedBefore[request.id].map(visible) ?? false) {
+            if let cutoff, let at = request.requestedAt, at < cutoff { continue }
             let who = request.author.map { "@\($0)" } ?? "Someone"
             let whom = request.viaTeam ? "your team" : "you"
             let stamp = request.requestedAt.map { String(Int($0.timeIntervalSince1970)) } ?? "-"
@@ -246,8 +284,9 @@ enum NotificationEvents {
                 guard let previous = oldDeploys[repo] else { continue }
                 let byName = Dictionary(previous.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
                 let approvalsBefore = Set(previous.compactMap(\.approvalRunID))
+                let approvalsKnown = !old.incompleteApprovals.contains(repo)
                 for environment in newDeploys[repo] ?? [] {
-                    if let runID = environment.approvalRunID, !approvalsBefore.contains(runID) {
+                    if approvalsKnown, let runID = environment.approvalRunID, !approvalsBefore.contains(runID) {
                         let via = environment.workflowFile ?? "A workflow"
                         let sha = (environment.approvalSHA ?? environment.sha).map { " \(String($0.prefix(7)))" } ?? ""
                         events.append(Event(kind: .deployApproval, id: "deploy-approval:\(repo)/\(environment.name):\(runID)",
@@ -262,6 +301,10 @@ enum NotificationEvents {
     }
 
     private static let finished: Set<Deployment.State> = [.deployed, .failed]
+
+    /// Search results lag a little behind a new request, so one made just before the last poll can first show
+    /// up in this one.
+    static let reentryGrace: TimeInterval = 10 * 60
 
     /// A deployment that went live or failed since the last poll: one that was running, or a new one
     /// that started and finished in between.
@@ -319,6 +362,7 @@ struct NotificationTracker: Sendable {
     mutating func update(_ snapshot: WorkSnapshot, partial: Bool, settings: NotificationSettings,
                          includeTeamRequests: Bool) -> [NotificationEvents.Event] {
         let old = baseline
+        let snapshot = old.map { snapshot.carryingKnownMergeable(from: $0) } ?? snapshot
         baseline = partial ? old.map { snapshot.keepingMissing(from: $0) } ?? snapshot : snapshot
         guard let old else { return [] }
         let events = NotificationEvents.diff(old: old, new: snapshot, settings: settings, includeTeamRequests: includeTeamRequests)

@@ -90,6 +90,8 @@ struct DeployEnvironment: Identifiable, Hashable, Sendable {
     /// The Actions run of an in-progress deploy, with its jobs and typical duration.
     var run: CIRun?
     var workflowFile: String?
+    /// Kept from an earlier poll because its repo's deployments didn't load this time.
+    var isStale = false
 
     var id: String { "\(repository)|\(name)" }
 
@@ -134,6 +136,7 @@ struct DeployEnvironment: Identifiable, Hashable, Sendable {
 
     /// Live, or queued in the last half hour (it should start any moment), as for CI runs.
     func keepsPollingFast(now: Date) -> Bool {
+        if isStale { return false }
         if isLive(now: now) { return true }
         guard phase == .queued, let deployment else { return false }
         return now.timeIntervalSince(deployment.createdAt) < 30 * 60
@@ -141,7 +144,7 @@ struct DeployEnvironment: Identifiable, Hashable, Sendable {
 
     /// Where a click goes: the approval's run, the deploy's run or log, else the repo's deployments page.
     var url: URL {
-        activeApproval?.runURL ?? run?.url ?? deployment?.logURL
+        activeApproval?.runURL ?? run?.url ?? deployment?.logURL.flatMap { WebLink.isSafe($0) ? $0 : nil }
             ?? URL(string: "https://github.com/\(repository)/deployments")!
     }
 
@@ -173,9 +176,10 @@ struct DeployEnvironment: Identifiable, Hashable, Sendable {
     /// What deploys add to the menu bar's countdown: live deploys, plus live CI runs that aren't one of them
     /// (a deploy's run shows up in CI too, and must count once, as the deploy).
     static func inFlight(ciRuns: [CIRun], environments: [DeployEnvironment], now: Date) -> [WorkMenuBarState.InFlight] {
-        let deploys = environments.filter { $0.isLive(now: now) }
+        // Data kept from an earlier poll may long be over: it doesn't count.
+        let deploys = environments.filter { !$0.isStale && $0.isLive(now: now) }
         let deployRuns = Set(deploys.compactMap { $0.run?.id ?? $0.deployment?.runID })
-        let ci = ciRuns.filter { $0.isLive(now: now) && !deployRuns.contains($0.id) }
+        let ci = ciRuns.filter { !$0.isStale && $0.isLive(now: now) && !deployRuns.contains($0.id) }
             .map { WorkMenuBarState.InFlight(kind: .ci, startedAt: $0.startedAt, typical: $0.typical) }
         let deploying = deploys.compactMap { environment in
             environment.startedAt.map {
@@ -193,6 +197,8 @@ struct DeployRepo: Identifiable, Hashable, Sendable {
     var defaultBranch: String?
     var headSHA: String?
     var environments: [DeployEnvironment]
+    /// Its pending approvals have never loaded this session, so "none waiting" is a guess.
+    var approvalsIncomplete = false
 
     var id: String { repository }
 }

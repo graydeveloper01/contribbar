@@ -10,6 +10,8 @@ struct WorkClient {
     var cache: RESTCache?
     /// Waits before each retry of a transient failure (so 1 try + 2 retries by default).
     var retryDelays: [Duration] = [.seconds(1), .seconds(3)]
+    /// Shared across refreshes: once GitHub says to back off, requests fail at once until it said to resume.
+    var rateLimits: RateLimits?
 
     typealias ClientError = GitHubClient.ClientError
 
@@ -22,11 +24,14 @@ struct WorkClient {
     /// review-request searches fetch request events and pending reviewers, to keep the query's cost down.
     static func pullRequestsQuery(includeInvolved: Bool) -> String {
         let open = "is:open is:pr archived:false"
+        // Search's default "best match" order can shuffle which 50 come back from one poll to the next, making
+        // a request look new; a new request updates its PR, so the most recently updated ones are the ones to keep.
+        let recent = "sort:updated-desc"
         var searches = [
             ("authored", "\(open) author:@me"),
             ("assigned", "\(open) assignee:@me"),
-            ("direct", "\(open) user-review-requested:@me"),
-            ("requested", "\(open) review-requested:@me"),
+            ("direct", "\(open) user-review-requested:@me \(recent)"),
+            ("requested", "\(open) review-requested:@me \(recent)"),
         ]
         if includeInvolved { searches.append(("involved", "\(open) involves:@me")) }
         let aliases = searches.map { alias, query in
@@ -115,8 +120,11 @@ struct WorkClient {
                 guard let node = node.value else { continue }
                 var pr = node.pullRequest(viewer: me, isRequest: isRequests)
                 let fields = broken[alias]?[index] ?? []
+                let checksErrored = node.commits == nil || fields.contains("commits")
+                // With nothing to fall back on, "no checks" is made up: it mustn't look like a change once they load.
+                if checksErrored { pr.checksIncomplete = before[pr.id]?.checksIncomplete ?? true }
                 if let old = before[pr.id] {
-                    if node.commits == nil || fields.contains("commits") {
+                    if checksErrored {
                         pr.checks = old.checks
                         pr.checkCount = old.checkCount
                         pr.rollupState = old.rollupState
@@ -169,6 +177,7 @@ struct WorkClient {
     }
 
     private func graphQLOnce<T: Decodable>(_ query: String, variables: [String: String]) async throws -> GraphQLResult<T> {
+        try rateLimits?.check()
         var request = URLRequest(url: URL(string: "https://api.github.com/graphql")!)
         request.httpMethod = "POST"
         request.setValue("bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -180,8 +189,10 @@ struct WorkClient {
         request.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (body, response) = try await session.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let http = response as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
         if status == 401 { throw ClientError.unauthorized }
+        try noteRateLimit(http, status: status, body: body)
         guard (200..<300).contains(status) else { throw ClientError.http(status) }
 
         return try Self.decodeGraphQL(body)
@@ -203,6 +214,7 @@ struct WorkClient {
     }
 
     private func restOnce(_ url: URL) async throws -> Data {
+        try rateLimits?.check()
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)  // we handle ETags ourselves
         request.setValue("bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -220,10 +232,49 @@ struct WorkClient {
             return cached.body
         }
         if status == 401 { throw ClientError.unauthorized }
+        try noteRateLimit(http, status: status, body: body)
         guard (200..<300).contains(status) else { throw ClientError.http(status) }
         cache?.record(notModified: false)
         if let etag = http?.value(forHTTPHeaderField: "ETag") { cache?.store(url: url, etag: etag, body: body) }
         return body
+    }
+
+    /// Records a rate limit for every later request, and throws if this one was refused by it.
+    private func noteRateLimit(_ http: HTTPURLResponse?, status: Int, body: Data) throws {
+        var headers: [String: String] = [:]
+        for name in ["retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"] {
+            headers[name] = http?.value(forHTTPHeaderField: name)
+        }
+        guard let limit = Self.rateLimit(status: status, headers: headers, body: body, now: .now) else { return }
+        rateLimits?.record(limit.until)
+        if limit.refused { throw ClientError.rateLimited(until: limit.until) }
+    }
+
+    /// GitHub's rate limits, for GraphQL and REST alike: a `Retry-After` on an error, a 429, a 403 with no requests
+    /// remaining (or one about a secondary limit), or GraphQL's `RATE_LIMITED` error. Returns when to resume,
+    /// and whether this response was refused; a response that used the last request still went through.
+    /// `headers` are keyed lowercased.
+    static func rateLimit(status: Int, headers: [String: String], body: Data, now: Date) -> (until: Date, refused: Bool)? {
+        let ok = (200..<300).contains(status)
+        if !ok, let seconds = headers["retry-after"].flatMap(TimeInterval.init), seconds >= 0 {
+            return (now.addingTimeInterval(max(seconds, 1)), true)
+        }
+        let exhausted = headers["x-ratelimit-remaining"] == "0"
+        let reset = headers["x-ratelimit-reset"].flatMap(TimeInterval.init).map(Date.init(timeIntervalSince1970:))
+            .flatMap { $0 > now ? $0 : nil }
+        // Without a reset time (a secondary limit), GitHub asks for at least a minute.
+        let resume = (exhausted ? reset : nil) ?? now.addingTimeInterval(60)
+        if status == 429 { return (resume, true) }
+        if status == 403 && (exhausted || mentionsRateLimit(body)) { return (resume, true) }
+        if ok && exhausted {
+            // GraphQL refuses with a 200 and an error instead of data.
+            return (resume, body.range(of: Data("RATE_LIMITED".utf8)) != nil)
+        }
+        return nil
+    }
+
+    private static func mentionsRateLimit(_ body: Data) -> Bool {
+        String(decoding: body.prefix(4096), as: UTF8.self).localizedCaseInsensitiveContains("rate limit")
     }
 
     /// Query values are percent-encoded strictly, so branch names with `+`, `&` or `#` survive.
@@ -250,7 +301,7 @@ struct WorkClient {
     }()
 }
 
-/// REST responses by URL, for conditional requests. Bounded: the oldest entries go first.
+/// REST responses by URL, for conditional requests. Bounded by size: the least recently used go first.
 final class RESTCache: Sendable {
     struct Entry: Sendable {
         let etag: String
@@ -264,33 +315,71 @@ final class RESTCache: Sendable {
 
     private struct State {
         var entries: [URL: Entry] = [:]
+        /// Least recently used first.
         var order: [URL] = []
+        var bytes = 0
         var stats = Stats()
+
+        mutating func touch(_ url: URL) {
+            if let index = order.firstIndex(of: url) { order.remove(at: index) }
+            order.append(url)
+        }
     }
 
     private let state = Mutex(State())
-    private let limit: Int
+    private let maxBytes: Int
 
-    init(limit: Int = 300) { self.limit = limit }
+    init(maxBytes: Int = 8 << 20) { self.maxBytes = maxBytes }
 
     var stats: Stats { state.withLock { $0.stats } }
+    var bytes: Int { state.withLock { $0.bytes } }
 
-    func entry(for url: URL) -> Entry? { state.withLock { $0.entries[url] } }
+    func entry(for url: URL) -> Entry? {
+        state.withLock { state -> Entry? in
+            guard let entry = state.entries[url] else { return nil }
+            state.touch(url)
+            return entry
+        }
+    }
 
     func store(url: URL, etag: String, body: Data) {
+        guard body.count <= maxBytes else { return }
         state.withLock { state in
-            if state.entries.updateValue(Entry(etag: etag, body: body), forKey: url) == nil { state.order.append(url) }
-            while state.order.count > limit { state.entries[state.order.removeFirst()] = nil }
+            if let old = state.entries.updateValue(Entry(etag: etag, body: body), forKey: url) {
+                state.bytes -= old.body.count
+                state.touch(url)
+            } else {
+                state.order.append(url)
+            }
+            state.bytes += body.count
+            while state.bytes > maxBytes, !state.order.isEmpty {
+                let evicted = state.order.removeFirst()
+                state.bytes -= state.entries.removeValue(forKey: evicted)?.body.count ?? 0
+            }
         }
     }
 
     func record(notModified: Bool) {
         state.withLock { notModified ? ($0.stats.notModified += 1) : ($0.stats.fetched += 1) }
     }
+}
 
-    /// Another account: none of its responses should be reused.
-    func removeAll() {
-        state.withLock { $0 = State() }
+/// When GitHub said requests may resume after a rate limit. Shared by every client of one account.
+final class RateLimits: Sendable {
+    private let until = Mutex<Date?>(nil)
+
+    /// Still limited at `now`: when it ends.
+    func resumesAt(now: Date = .now) -> Date? {
+        until.withLock { $0.flatMap { $0 > now ? $0 : nil } }
+    }
+
+    func record(_ date: Date) {
+        until.withLock { $0 = max($0 ?? date, date) }
+    }
+
+    /// Fails without a request while limited.
+    func check(now: Date = .now) throws {
+        if let resume = resumesAt(now: now) { throw GitHubClient.ClientError.rateLimited(until: resume) }
     }
 }
 

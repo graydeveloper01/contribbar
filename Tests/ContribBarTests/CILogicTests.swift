@@ -200,12 +200,20 @@ private func job(_ name: String, _ status: String, _ conclusion: String? = nil, 
         #expect(url.absoluteString == "https://api.github.com/repos/a/b/actions/runs?branch=feat%2Fx%2By%26z&per_page=20")
     }
 
-    @Test func cacheIsBounded() {
-        let cache = RESTCache(limit: 2)
-        for index in 0..<3 {
-            cache.store(url: URL(string: "https://x/\(index)")!, etag: "e\(index)", body: Data())
-        }
-        #expect(cache.entry(for: URL(string: "https://x/0")!) == nil)
-        #expect(cache.entry(for: URL(string: "https://x/2")!)?.etag == "e2")
+    @Test func cacheIsBoundedBySizeAndEvictsLeastRecentlyUsed() {
+        let cache = RESTCache(maxBytes: 300)
+        func url(_ index: Int) -> URL { URL(string: "https://x/\(index)")! }
+        for index in 0..<3 { cache.store(url: url(index), etag: "e\(index)", body: Data(count: 100)) }
+        #expect(cache.bytes == 300)
+        _ = cache.entry(for: url(0))  // used, so 1 is now the least recently used
+        cache.store(url: url(3), etag: "e3", body: Data(count: 100))
+        #expect(cache.entry(for: url(1)) == nil)
+        #expect(cache.entry(for: url(0))?.etag == "e0" && cache.entry(for: url(3))?.etag == "e3")
+        #expect(cache.bytes == 300)
+        // Replacing an entry counts its new size only; a body bigger than the whole cache isn't kept.
+        cache.store(url: url(3), etag: "e3b", body: Data(count: 50))
+        #expect(cache.bytes == 250)
+        cache.store(url: url(9), etag: "big", body: Data(count: 301))
+        #expect(cache.entry(for: url(9)) == nil && cache.bytes == 250)
     }
 }

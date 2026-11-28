@@ -129,7 +129,7 @@ private struct YourPRRow: View {
             if let chip = pr.chip { Chip(chip: chip) }
             if let log = pr.failingLogURL {
                 Button {
-                    NSWorkspace.shared.open(log)
+                    WebLink.open(log)
                 } label: {
                     HStack(spacing: 3) {
                         Text("Log")
@@ -226,7 +226,7 @@ private struct PRRow<Leading: View, Meta: View, Trailing: View>: View {
     var body: some View {
         HStack(spacing: 10) {
             Button {
-                NSWorkspace.shared.open(pr.url)
+                WebLink.open(pr.url)
             } label: {
                 HStack(spacing: 10) {
                     leading
