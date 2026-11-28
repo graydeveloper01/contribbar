@@ -10,8 +10,16 @@ final class StatusController: NSObject {
     private let work: WorkStore
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let panel: GlassPanel
-    private var snapshotSubscription: AnyCancellable?
+    private var buttonSubscriptions: Set<AnyCancellable> = []
     private var themeSubscription: AnyCancellable?
+    /// Spinner frames and the countdown; runs only while something is running.
+    private var animationTimer: Timer?
+    private var animationInterval: TimeInterval = 0
+    /// Redraws when the next "just finished" halo should go out.
+    private var haloTimer: Timer?
+    private var haloDate: Date?
+    /// Work state is recomputed at most once a second; spinner frames in between reuse it.
+    private var cachedWorkState: (second: Int, state: WorkMenuBarState?, glyph: ContributionsGlyph?)?
     private var observers: [NSObjectProtocol] = []
     private var clickMonitor: Any?
     private var lastHidden = Date.distantPast
@@ -27,11 +35,21 @@ final class StatusController: NSObject {
             button.action = #selector(togglePanel)
             button.imagePosition = .imageLeading
         }
-        snapshotSubscription = store.$snapshot
-            .combineLatest(UserDefaults.standard.publisher(for: \.granularity).removeDuplicates())
-            .sink { [weak self] snapshot, granularity in
-                self?.updateButton(snapshot, granularity: Granularity(rawValue: granularity) ?? .daily)
-            }
+        // Anything the item shows: contributions, the panel's mode and granularity, and Work's data.
+        // (objectWillChange fires before the change, so the update runs on the next turn of the run loop.)
+        let defaults = UserDefaults.standard
+        Publishers.Merge4(
+            store.$snapshot.map { _ in () },
+            defaults.publisher(for: \.granularity).removeDuplicates().map { _ in () },
+            defaults.publisher(for: \.panelMode).removeDuplicates().map { _ in () },
+            work.objectWillChange.map { _ in () }
+        )
+        .receive(on: RunLoop.main)
+        .sink { [weak self] in
+            self?.cachedWorkState = nil
+            self?.updateButton()
+        }
+        .store(in: &buttonSubscriptions)
         // Applying the theme to the window (not just SwiftUI) also switches the glass and the AppKit-backed colors.
         themeSubscription = UserDefaults.standard.publisher(for: \.theme).sink { [weak self] value in
             self?.panel.appearance = (Theme(rawValue: value) ?? .system).nsAppearance
@@ -42,21 +60,116 @@ final class StatusController: NSObject {
         })
     }
 
-    private func updateButton(_ snapshot: ContributionSnapshot?, granularity: Granularity) {
+    /// The menu bar follows the panel's mode, unless Work is hidden or turned off for another account.
+    private var showsWork: Bool {
+        UserDefaults.standard.panelMode == PanelMode.work.rawValue && work.showInPanel && !work.availability.isMismatch
+    }
+
+    private func updateButton() {
         guard let button = statusItem.button else { return }
-        if let snapshot {
-            let recent = Array(snapshot.periods(granularity).suffix(7))
-            let current = recent.last?.count ?? 0
-            button.image = MenuBarIcon.image(for: recent.map(\.level))
-            button.title = " \(current)"
-            button.toolTip = granularity == .daily
-                ? "\(current.contributionsLabel) today"
-                : "\(current.contributionsLabel) so far this week"
+        let now = Date.now
+        let second = Int(now.timeIntervalSinceReferenceDate)
+        if cachedWorkState?.second != second {
+            let ready = work.availability.isReady && work.lastUpdated != nil
+            cachedWorkState = (second, ready ? work.menuBarState(now: now) : nil, work.contributionsGlyph(now: now))
+        }
+        let spin = now.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: WorkMenuBarIcon.spinPeriod) / WorkMenuBarIcon.spinPeriod
+        let animating: Bool
+        let spinning: Bool
+
+        if showsWork {
+            let state = cachedWorkState?.state
+            let summary = state?.summary ?? (work.availability.needsSetup
+                ? "Pull requests: the GitHub CLI isn't connected yet."
+                : "Pull requests: loading…")
+            let image = WorkMenuBarIcon.image(for: state, spin: spin)
+            image.accessibilityDescription = summary
+            button.image = image
+            button.title = ""
+            // Only when it changes: resetting a tooltip while it's showing would hide it.
+            if button.toolTip != summary {
+                button.toolTip = summary
+                button.setAccessibilityLabel(summary)
+            }
+            animating = state?.isAnimating ?? false
+            spinning = state?.hasSpinner ?? false
         } else {
+            let glyph = cachedWorkState?.glyph
+            updateContributions(button, glyph: glyph, spin: spin)
+            animating = glyph == .running
+            spinning = animating
+        }
+
+        scheduleAnimation(animating ? (spinning ? 1.0 / 6 : 1.0) : nil)
+        scheduleHaloExpiry(showsWork ? WorkMenuBarState.nextHaloExpiry(work.finishedAt, now: now) : nil)
+    }
+
+    private func updateContributions(_ button: NSStatusBarButton, glyph: ContributionsGlyph?, spin: Double) {
+        let granularity = Granularity(rawValue: UserDefaults.standard.granularity) ?? .daily
+        guard let snapshot = store.snapshot else {
             button.image = NSImage(systemSymbolName: "square.grid.3x3.fill", accessibilityDescription: "GitHub contributions")
             button.title = ""
             button.toolTip = nil
+            button.setAccessibilityLabel(nil)
+            return
         }
+        let recent = Array(snapshot.periods(granularity).suffix(7))
+        let current = recent.last?.count ?? 0
+        button.image = MenuBarIcon.image(for: recent.map(\.level))
+        var tip = granularity == .daily
+            ? "\(current.contributionsLabel) today"
+            : "\(current.contributionsLabel) so far this week"
+        if let glyph {
+            // One status glyph after the count, as a text attachment so it sits on the baseline.
+            let font = NSFont.menuBarFont(ofSize: 0)
+            let attachment = NSTextAttachment()
+            attachment.image = WorkMenuBarIcon.glyph(glyph, spin: spin)
+            attachment.bounds = NSRect(x: 0, y: (font.capHeight - 10) / 2, width: 10, height: 10)
+            let title = NSMutableAttributedString(string: " \(current) ", attributes: [.font: font, .foregroundColor: NSColor.labelColor])
+            title.append(NSAttributedString(attachment: attachment))
+            button.attributedTitle = title
+            tip += ". " + glyph.summary
+        } else {
+            button.title = " \(current)"
+        }
+        if button.toolTip != tip { button.toolTip = tip }
+        button.setAccessibilityLabel(nil)
+    }
+
+    /// nil stops the timer. Spinner frames at 6 fps; a countdown alone ticks once a second.
+    private func scheduleAnimation(_ interval: TimeInterval?) {
+        guard let interval else {
+            animationTimer?.invalidate()
+            animationTimer = nil
+            animationInterval = 0
+            return
+        }
+        guard animationTimer == nil || animationInterval != interval else { return }
+        animationTimer?.invalidate()
+        animationInterval = interval
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateButton() }
+        }
+        timer.tolerance = interval / 5
+        RunLoop.main.add(timer, forMode: .common)
+        animationTimer = timer
+    }
+
+    private func scheduleHaloExpiry(_ date: Date?) {
+        guard date != haloDate else { return }
+        haloDate = date
+        haloTimer?.invalidate()
+        haloTimer = nil
+        guard let date else { return }
+        let timer = Timer(fire: date.addingTimeInterval(0.1), interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.haloDate = nil
+                self?.cachedWorkState = nil
+                self?.updateButton()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        haloTimer = timer
     }
 
     @objc private func togglePanel() {

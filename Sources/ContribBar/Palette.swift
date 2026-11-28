@@ -59,9 +59,14 @@ enum StatusTone {
 
 extension Palette {
     static func dynamic(light: UInt32, dark: UInt32) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
+        Color(nsColor: dynamicNSColor(light: light, dark: dark))
+    }
+
+    /// Resolved when drawn, so menu bar images follow the menu bar's own appearance.
+    static func dynamicNSColor(light: UInt32, dark: UInt32) -> NSColor {
+        NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(hex: dark) : NSColor(hex: light)
-        })
+        }
     }
 }
 
