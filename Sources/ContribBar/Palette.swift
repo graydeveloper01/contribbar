@@ -18,19 +18,16 @@ enum Palette {
     }
 }
 
-/// Contribution colours inside the panel. Read it from the environment: a solid finish swaps
-/// GitHub's greens for its own level ramp.
+/// Contribution colours inside the panel, read from the environment so views share one source.
 struct ContributionPalette {
-    static let github = ContributionPalette(finish: nil)
-
-    let finish: Finish?
+    static let github = ContributionPalette()
 
     func color(_ level: ContributionLevel) -> Color {
-        finish?.levelColor(level) ?? Color(nsColor: Palette.nsColor(level))
+        Color(nsColor: Palette.nsColor(level))
     }
 
     /// Icons and "more than" highlights.
-    var accent: Color { finish?.accent ?? color(.third) }
+    var accent: Color { color(.third) }
 }
 
 extension EnvironmentValues {
