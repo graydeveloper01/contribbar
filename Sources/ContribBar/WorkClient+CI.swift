@@ -34,11 +34,14 @@ extension WorkClient {
 
     // MARK: Repos
 
+    /// `ownerAffiliations` defaults to `[OWNER, COLLABORATOR]` and filters on top of `affiliations`, so without it
+    /// repos owned by your organizations are dropped even though you're a member.
     static let reposQuery = """
     query($after: String) {
       viewer {
         repositories(first: 100, after: $after, orderBy: {field: PUSHED_AT, direction: DESC},
-                     affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER], isArchived: false) {
+                     affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER],
+                     ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER], isArchived: false) {
           totalCount
           pageInfo { hasNextPage endCursor }
           nodes {
@@ -52,7 +55,8 @@ extension WorkClient {
     }
     """
 
-    /// Your non-archived repos, most recently pushed first, up to `maxPages` × 100.
+    /// Your non-archived repos (yours, ones you collaborate on, your organizations'), most recently pushed first,
+    /// up to `maxPages` × 100.
     func repositories(maxPages: Int = 5, now: Date = .now) async throws -> RepoList {
         var repos: [RepoInfo] = []
         var cursor: String?

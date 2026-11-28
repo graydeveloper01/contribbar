@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 @testable import ContribBar
 
@@ -176,6 +177,27 @@ private func job(_ name: String, _ status: String, _ conclusion: String? = nil, 
         #expect(ChosenRepos.defaultChoice(many, now: now).count == ChosenRepos.defaultLimit)
     }
 
+    // `ownerAffiliations` defaults to [OWNER, COLLABORATOR]: without it, org-owned repos never reach the picker.
+    @Test func repoListIncludesOrganizationRepos() {
+        let query = WorkClient.reposQuery
+        #expect(query.contains("affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]"))
+        #expect(query.contains("ownerAffiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]"))
+        #expect(query.contains("repositories(first: 100, after: $after, orderBy: {field: PUSHED_AT, direction: DESC}"))
+    }
+
+    // Pages of 100 until GitHub says there are no more, at most five: exactly 100 is one request, 101 two.
+    @Test(arguments: [(total: 100, requests: 1, listed: 100), (101, 2, 101), (499, 5, 499), (500, 5, 500), (750, 5, 500)])
+    func repoListPaging(total: Int, requests: Int, listed: Int) async throws {
+        let token = "paging-\(total)"
+        let client = WorkClient(token: token, session: ReposStub.session(token: token, total: total), retryDelays: [])
+        let list = try await client.repositories(now: now)
+        #expect(list.repos.count == listed)
+        #expect(Set(list.repos.map(\.nameWithOwner)).count == listed)
+        #expect(list.repos.first?.nameWithOwner == "acme/r0")
+        #expect(list.totalCount == total)
+        #expect(ReposStub.requests(token: token) == requests)
+    }
+
     @Test func savedOnlyAfterEditing() {
         let defaults = MemoryDefaults()
         #expect(ChosenRepos.saved(in: defaults) == nil)
@@ -215,5 +237,62 @@ private func job(_ name: String, _ status: String, _ conclusion: String? = nil, 
         #expect(cache.bytes == 250)
         cache.store(url: url(9), etag: "big", body: Data(count: 301))
         #expect(cache.entry(for: url(9)) == nil && cache.bytes == 250)
+    }
+}
+
+/// Answers the repo-list query with `total` repos in pages of 100, cursors being the next offset. Tests run in
+/// parallel, so each one is told apart by its token.
+private final class ReposStub: URLProtocol {
+    private static let totals = Mutex<[String: Int]>([:])
+    private static let counts = Mutex<[String: Int]>([:])
+
+    static func session(token: String, total: Int) -> URLSession {
+        totals.withLock { $0["bearer \(token)"] = total }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ReposStub.self]
+        return URLSession(configuration: configuration)
+    }
+
+    static func requests(token: String) -> Int { counts.withLock { $0["bearer \(token)"] ?? 0 } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let key = request.value(forHTTPHeaderField: "Authorization") ?? ""
+        Self.counts.withLock { $0[key, default: 0] += 1 }
+        let total = Self.totals.withLock { $0[key] } ?? 0
+        let start = Int(Self.variables(request)["after"] ?? "") ?? 0
+        let end = min(start + 100, total)
+        let nodes = (start..<end).map { index in
+            #"{"nameWithOwner": "acme/r\#(index)", "pushedAt": "2026-11-29T10:00:00Z", "defaultBranchRef": {"name": "main"},"#
+                + #" "object": null, "deployments": {"totalCount": 0}}"#
+        }
+        let body = """
+        {"data": {"viewer": {"repositories": {"totalCount": \(total),
+          "pageInfo": {"hasNextPage": \(end < total), "endCursor": "\(end)"}, "nodes": [\(nodes.joined(separator: ","))]}}}}
+        """
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    /// The body arrives as a stream inside a URLProtocol.
+    private static func variables(_ request: URLRequest) -> [String: String] {
+        var data = request.httpBody ?? Data()
+        if data.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let read = stream.read(&buffer, maxLength: buffer.count)
+                guard read > 0 else { break }
+                data.append(buffer, count: read)
+            }
+        }
+        let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        return payload?["variables"] as? [String: String] ?? [:]
     }
 }

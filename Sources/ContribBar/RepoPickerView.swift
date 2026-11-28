@@ -112,7 +112,7 @@ struct RepoPickerFooter: View {
                     Label("Checked in rotation; updates may lag", systemImage: "arrow.triangle.2.circlepath")
                         .help("CI is checked in up to \(ChosenRepos.perPoll) chosen repos per refresh, taking turns, to stay well within GitHub's rate limit.")
                 } else {
-                    Text("Suggested: repos you pushed to in the last 30 days")
+                    Text("Suggested: repos pushed to in the last 30 days")
                 }
             }
             .font(.callout)
