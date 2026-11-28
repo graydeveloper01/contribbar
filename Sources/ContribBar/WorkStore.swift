@@ -57,7 +57,8 @@ final class WorkStore: ObservableObject {
         didSet {
             guard showInPanel != oldValue else { return }
             if !Self.isDemo { UserDefaults.standard.set(showInPanel, forKey: Self.showInPanelKey) }
-            if showInPanel { pollNow() }
+            // Polling stops while hidden, so whatever changed meanwhile is a new baseline, not news.
+            if showInPanel { pollNow() } else { notificationTracker.reset() }
         }
     }
     @Published var filters = PRFilters.load() {
@@ -66,6 +67,14 @@ final class WorkStore: ObservableObject {
             filters.save()
             // Only the involves filter changes what's fetched; the rest filter what's already here.
             if filters.involves != oldValue.involves { pollNow() }
+        }
+    }
+    /// Settings › "Notify me when".
+    @Published var notifications = NotificationSettings.load() {
+        didSet {
+            guard notifications != oldValue, !Self.isDemo else { return }
+            notifications.save()
+            if notifications.anyOn && availability.isReady { Notifier.shared.requestAuthorizationIfNeeded() }
         }
     }
 
@@ -106,6 +115,10 @@ final class WorkStore: ObservableObject {
     private var workflowFiles: [Int: String] = [:]
     /// Deploy runs that no longer exist (deleted, or past retention): not asked for again.
     private var missingRuns: Set<Int> = []
+    /// The last poll's state and what's been announced, for notifications.
+    private var notificationTracker = NotificationTracker()
+    /// This poll dropped PRs that came back null: they may reappear next time.
+    private var pollDroppedItems = false
 
     init(contributions: ContributionStore) {
         self.contributions = contributions
@@ -165,11 +178,20 @@ final class WorkStore: ObservableObject {
 
     /// The single "something is in progress" signal that sets the polling pace: checks, runs or deploys executing
     /// now (or just queued). Waiting (for a runner or an approval), long-queued and stuck ones don't count.
-    var isAnythingRunning: Bool {
+    var isAnythingRunning: Bool { runningDescription != nil }
+
+    /// What's keeping polling fast, for the footer's "every 20 s while CI runs".
+    var runningDescription: String? {
         let now = Date.now
-        return sections.yours.contains { !$0.liveChecks(now: now).isEmpty }
+        let ci = sections.yours.contains { !$0.liveChecks(now: now).isEmpty }
             || (ciRuns ?? []).contains { $0.keepsPollingFast(now: now) }
-            || deployEnvironments.contains { $0.keepsPollingFast(now: now) }
+        let deploy = deployEnvironments.contains { $0.keepsPollingFast(now: now) }
+        return switch (ci, deploy) {
+        case (true, true): "CI and deploys run"
+        case (true, false): "CI runs"
+        case (false, true): "a deploy runs"
+        case (false, false): nil
+        }
     }
 
     private var deployEnvironments: [DeployEnvironment] { (deployRepos ?? []).flatMap(\.environments) }
@@ -324,6 +346,7 @@ final class WorkStore: ObservableObject {
             errorMessage = nil
             partialWarning = warnings.isEmpty ? nil : warnings.joined(separator: "\n")
             offlineAttempts = 0
+            announceChanges(partial: !warnings.isEmpty || pollDroppedItems)
         } catch is AccountChanged {
             // Its results were dropped; the next refresh is already queued.
         } catch {
@@ -360,6 +383,7 @@ final class WorkStore: ObservableObject {
         let before = Dictionary(sections.yours.map { ($0.id, $0.ci) }, uniquingKeysWith: { a, _ in a })
         let result = try await client.fetchPullRequests(includeInvolved: filters.involves, previous: pullRequests)
         try ensureSameAccount(generation)
+        pollDroppedItems = result.droppedNodes > 0
         if result.droppedNodes > 0 {
             Self.log.debug("Pull requests: \(result.droppedNodes, privacy: .public) nodes were null or didn't decode")
         }
@@ -385,6 +409,19 @@ final class WorkStore: ObservableObject {
             finished[pr.id] = now
         }
         if finished != finishedAt { finishedAt = finished }
+    }
+
+    // MARK: Notifications
+
+    /// Compares this poll with the last one and posts what changed. The first poll after launch, an account
+    /// change or a return to ready only sets the baseline. Permission is asked for here, once Work has loaded.
+    private func announceChanges(partial: Bool) {
+        let snapshot = WorkSnapshot.make(yours: sections.yours, lists: pullRequests, ciRuns: ciRuns, deployRepos: deployRepos)
+        let events = notificationTracker.update(snapshot, partial: partial, settings: notifications,
+                                                includeTeamRequests: filters.requestedFromTeams)
+        guard notifications.anyOn else { return }
+        Notifier.shared.requestAuthorizationIfNeeded()
+        Notifier.shared.post(events)
     }
 
     // MARK: CI
@@ -859,6 +896,7 @@ final class WorkStore: ObservableObject {
         workflowFiles = [:]
         missingRuns = []
         restCache.removeAll()
+        notificationTracker.reset()
         updateChosen()
     }
 

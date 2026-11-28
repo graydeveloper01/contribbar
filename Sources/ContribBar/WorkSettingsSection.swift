@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Settings › "Pull requests, CI & deploys": whether Work shows in the panel, the GitHub CLI account,
-/// and which repos CI and deploys watch. (Notification choices come in a later phase.)
+/// and which repos CI and deploys watch. Notification choices follow in `NotificationSettingsSection`.
 struct WorkSettingsSection: View {
     @EnvironmentObject private var work: WorkStore
     let chooseRepos: () -> Void

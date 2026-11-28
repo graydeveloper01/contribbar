@@ -1,6 +1,6 @@
 # ContribBar
 
-Your GitHub contribution graph in the macOS menu bar.
+Your GitHub contribution graph in the macOS menu bar, plus your pull requests, CI runs and deploys.
 
 <p align="center">
   <img src="docs/screenshots/year-dark.png" alt="ContribBar's Year tab in dark mode: a full-year contribution grid in a Liquid Glass panel" width="720">
@@ -34,6 +34,28 @@ Switch the panel from **Daily** to **Weekly** and everything counts by week (Sun
 | Year, weekly | 12 Weeks |
 |---|---|
 | <img src="docs/screenshots/year-weekly-dark.png" alt="Year tab counting weekly: each week of the year as one cell"> | <img src="docs/screenshots/weeks-light.png" alt="12 Weeks tab: bar chart of weekly totals"> |
+
+## Work: pull requests, CI and deploys
+
+The switch in the panel's header flips between **Contributions** and **Work**. Work shows what's happening with your code right now, in three tabs:
+
+| Tab | What you see |
+|---|---|
+| **Pull Requests** | Your open PRs, worst first (failing checks, then running, then passing), with review status and a Log button for failures; then PRs waiting on your review, longest-waiting first. A **Filter** menu picks what counts: authored by you, assigned to you, drafts, requested from you directly or from your teams, threads you're in, and only your chosen repos |
+| **CI** | Workflow runs on your PR branches and on the default branches of your chosen repos: running, queued and today's failures. Running ones show the current step and an estimate (`~53 s left`) from the median of the workflow's recent successful runs; past that, `1m 10s over usual` |
+| **Deploys** | Each environment's latest deploy, how far it's behind the default branch (one dot per commit), deploys in progress with an estimate, and deploys waiting for your approval |
+
+| Pull Requests | CI | Deploys |
+|---|---|---|
+| <img src="docs/screenshots/work-prs-dark.png" alt="Pull Requests tab: your PRs with check status and review chips, then review requests"> | <img src="docs/screenshots/work-ci-light.png" alt="CI tab: running and queued runs with estimates, and a failed run with its step"> | <img src="docs/screenshots/work-deploys-dark.png" alt="Deploys tab: environments with drift dots, a deploy in progress and one waiting for approval"> |
+
+<sub>These show the built-in demo data (`CONTRIBBAR_DEMO=1`), not a real account.</sub>
+
+In Work mode the menu bar shows one dot per open PR of yours (red failed, a spinner while running, green passed, a ring for no checks), then a countdown to whichever run or deploy finishes first (`⇡` marks a deploy, `+2` the others still running), then a blue count of things that need you: review requests and deploy approvals. In Contributions mode, a single glyph after the count says the same in short: failed, needs you, running or ready to merge.
+
+**Notifications** (optional, per type in Settings) tell you when CI fails on your PR, your PR is ready to merge, changes are requested, someone requests your review, a deploy needs your approval, or (off by default) a deploy finishes. They fire only when something changes, never for what's already there when ContribBar starts. Clicking one opens it on GitHub. macOS asks for permission the first time Work loads.
+
+Work is **read-only**: there are no re-run, approve or merge buttons. Everything links to github.com. Settings lets you hide Work entirely and choose which repos CI and Deploys watch (by default, those you pushed to in the last 30 days that have workflows).
 
 Other features:
 
@@ -72,8 +94,15 @@ open /Applications/ContribBar.app
 
 ```sh
 swift build        # debug build
+swift test         # unit tests for the pure logic (rollups, filters, estimates, menu bar, notifications)
 swift run          # run from the terminal (Ctrl-C to quit)
 ```
+
+`CONTRIBBAR_DEMO=1 swift run` fills Work with sample data and never touches gh or the network. `CONTRIBBAR_DEMO=signed-out` and `CONTRIBBAR_DEMO=mismatch` show the setup checklist and the turned-off Work button instead.
+
+Settings can be overridden for one run with launch arguments, which aren't saved: for example `swift run ContribBar -panelMode work -workTab CI -theme dark`.
+
+Notifications only work from the built app (`./build.sh`). macOS refuses them to a bare executable such as `swift run`, so there Settings says so and nothing is posted.
 
 ## Connecting your GitHub account
 
@@ -90,7 +119,9 @@ Limitations of this mode:
 
 ### Option 2: GitHub CLI (automatic)
 
-If you use the [GitHub CLI](https://cli.github.com) and are signed in (`gh auth login`), ContribBar picks up its token automatically via `gh auth token`, so there's nothing to configure. It looks for `gh` in `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`.
+If you use the [GitHub CLI](https://cli.github.com) and are signed in (`gh auth login`), ContribBar picks up its token automatically via `gh auth token`, so there's nothing to configure. It looks for `gh` in `/opt/homebrew/bin`, `/usr/local/bin` and `/usr/bin`, then asks your login shell where it is.
+
+Only the github.com login is used. A GitHub Enterprise login in gh is ignored.
 
 ### Option 3: Personal access token
 
@@ -109,10 +140,19 @@ Settings always shows which source is active. The official API uses your local t
 
 If GitHub's API has trouble (server errors or query timeouts, which can happen with very active accounts), ContribBar retries twice. If it still fails, it shows the same account's public graph, marked "public graph" in the footer, and goes back to the API on the next refresh.
 
+### The Work section
+
+Pull requests, CI and deploys need the **GitHub CLI**, signed in with the `repo` scope so private repos are included. That's gh's default, so `gh auth login` is usually all it takes; if your login lacks it, run `gh auth refresh -s repo`. Until then, Work shows a short checklist. The username and token options above are for contributions only.
+
+Work is turned off while Contributions shows a different account from gh's: a typed username for someone else, or a saved token that belongs to another account. Work always uses gh's account, so its PRs and runs would otherwise sit under someone else's name. Hover over the disabled Work button to see which setting to change. If the username you typed is your own, Work stays on.
+
 ## Privacy
 
 - ContribBar only talks to `api.github.com` (with a token) or `github.com` (without one).
-- Tokens you paste are stored in the macOS Keychain. The GitHub CLI token is read on each refresh and never stored.
+- Tokens you paste are stored in the macOS Keychain. The GitHub CLI token is read on each refresh and never stored. Work keeps gh's token in memory while it runs.
+- Work reads your login and token scopes, your open pull requests and their checks, workflow runs and jobs, deployments and pending deploy approvals in your chosen repos, and your repo list for the picker. It never writes anything.
+- Work refreshes about every 20 seconds while one of your runs or deploys is in progress and every 5 minutes otherwise, plus when you open the panel. Its REST requests send ETags, so unchanged answers come back as `304 Not Modified`, which GitHub doesn't count against your rate limit.
+- Notifications are posted locally by macOS. Nothing goes through a server.
 - There are no analytics and nothing else leaves your Mac.
 
 ## Project layout
@@ -129,12 +169,28 @@ Sources/ContribBar/
 ├── Palette.swift             GitHub greens and the menu bar icon
 ├── PopoverView.swift         Panel layout, header, footer
 ├── TodayView.swift  RangeView.swift  YearView.swift  SettingsView.swift
+│
+│   Work: pull requests, CI and deploys
+├── GitHubCLI.swift           Finding gh, its token, login and scopes
+├── WorkStore.swift           Availability, polling, Work's state, demo data
+├── WorkClient.swift          GraphQL and REST with an ETag cache (+CI, +Deploys)
+├── WorkModels.swift          PRs, check rollups, filters, availability
+├── CIModels.swift            Runs, jobs, estimates, chosen repos
+├── DeployModels.swift        Deployments, environments, drift, approvals
+├── WorkMenuBarState.swift    What the menu bar shows in Work mode
+├── WorkMenuBarIcon.swift     Drawing it
+├── NotificationEvents.swift  Which changes become notifications
+├── Notifier.swift            Posting them, and macOS permission
+├── WorkView.swift  PullRequestsView.swift  CIView.swift  DeploysView.swift
+├── WorkLockedView.swift  RepoPickerView.swift
+├── WorkSettingsSection.swift  NotificationSettingsSection.swift
+Tests/ContribBarTests/        Unit tests (`swift test`)
 build.sh                      Builds ContribBar.app
 ```
 
 ## Contributing
 
-Issues and pull requests are welcome. Please run `swift build` with no warnings before opening a PR.
+Issues and pull requests are welcome. Please run `swift build` with no warnings and `swift test` before opening a PR.
 
 ## License
 
