@@ -30,6 +30,8 @@ struct CIRun: Identifiable, Hashable, Sendable {
     var jobs: CIJobSummary?
     /// Median of recent successful runs of the same workflow, when known.
     var typical: TimeInterval?
+    /// `.github/workflows/release.yml`, for the Deploys tab's "via release.yml".
+    var workflowPath: String? = nil
 
     var workflow: WorkflowKey { WorkflowKey(repository: repository, workflowID: workflowID) }
     var isActive: Bool { state == .queued || state == .waiting || state == .running }

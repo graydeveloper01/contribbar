@@ -148,8 +148,12 @@ struct WorkClient {
     /// Posts a GraphQL query, retrying transient failures. Partial results are accepted: an org enforcing
     /// SAML SSO, for one, nulls out its PRs and adds an error, but everything else should still show.
     func graphQL<T: Decodable & Sendable>(_ query: String, variables: [String: String] = [:]) async throws -> T {
-        let response: GraphQLResult<T> = try await retrying { try await graphQLOnce(query, variables: variables) }
-        return response.data
+        try await graphQLResult(query, variables: variables).data
+    }
+
+    /// The same, with the errors that came with partial data.
+    func graphQLResult<T: Decodable & Sendable>(_ query: String, variables: [String: String] = [:]) async throws -> GraphQLResult<T> {
+        try await retrying { try await graphQLOnce(query, variables: variables) }
     }
 
     private func retrying<T>(_ operation: () async throws -> T) async throws -> T {
@@ -304,6 +308,8 @@ struct GraphQLFieldError: Decodable, Sendable {
 
     let message: String
     let path: [PathKey]?
+    /// "NOT_FOUND", "FORBIDDEN"…, when GitHub says.
+    var type: String? = nil
 }
 
 struct GraphQLResult<T> {

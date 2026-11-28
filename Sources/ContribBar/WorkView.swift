@@ -5,6 +5,8 @@ import SwiftUI
 struct WorkView: View {
     @EnvironmentObject private var work: WorkStore
     @AppStorage(WorkTab.key) private var tab: WorkTab = .pullRequests
+    /// Opens Settings' repo picker (from the Deploys tab's empty state).
+    let chooseRepos: () -> Void
 
     var body: some View {
         if work.availability.needsSetup || work.ghTimedOutPath != nil {
@@ -22,7 +24,7 @@ struct WorkView: View {
                     switch tab {
                     case .pullRequests: PRFilterMenu()
                     case .ci: CIRepoMenu()
-                    case .deploys: EmptyView()
+                    case .deploys: DeployRepoMenu()
                     }
                 }
 
@@ -30,28 +32,12 @@ struct WorkView: View {
                     switch tab {
                     case .pullRequests: PullRequestsView()
                     case .ci: CIView()
-                    case .deploys: ComingSoonView(symbol: "shippingbox", title: "Deploys are coming soon")
+                    case .deploys: DeploysView(chooseRepos: chooseRepos)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
         }
-    }
-}
-
-private struct ComingSoonView: View {
-    let symbol: String
-    let title: String
-
-    var body: some View {
-        VStack(spacing: 8) {
-            Image(systemName: symbol)
-                .font(.largeTitle)
-                .foregroundStyle(.secondary)
-            Text(title)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
