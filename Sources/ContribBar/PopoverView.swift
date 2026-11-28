@@ -81,7 +81,10 @@ struct PopoverView: View {
     @AppStorage(PanelMode.key) private var panelMode: PanelMode = .contributions
     @AppStorage(Appearance.transparencyKey) private var transparency = Appearance.defaultTransparency
     @AppStorage(Granularity.key) private var granularity: Granularity = .daily
+    @AppStorage(WorkTab.key) private var workTab: WorkTab = .pullRequests
     @State private var showingSettings = false
+    /// Settings' repo picker, which takes over the body and the footer.
+    @State private var choosingRepos = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -89,9 +92,11 @@ struct PopoverView: View {
             // Fixed height: the panel never resizes. (Animated window resizes behind Liquid Glass
             // crashed inside the system's glass renderer, and a steady panel feels calmer anyway.)
             Group {
-                if showingSettings {
+                if showingSettings && choosingRepos {
+                    RepoPickerView(back: finishChoosingRepos)
+                } else if showingSettings {
                     ScrollView {
-                        SettingsView { showingSettings = false }
+                        SettingsView(chooseRepos: { choosingRepos = true }) { showingSettings = false }
                     }
                     .scrollBounceBehavior(.basedOnSize)
                 } else if showsWork {
@@ -132,8 +137,14 @@ struct PopoverView: View {
         .glassEffect(.clear, in: .rect(cornerRadius: Appearance.cornerRadius))
     }
 
-    /// Work mode, unless Work is turned off for another account (then the store also resets the saved mode).
-    private var showsWork: Bool { panelMode == .work && !work.availability.isMismatch }
+    /// Work mode, unless Work is hidden in Settings or turned off for another account
+    /// (then the store also resets the saved mode).
+    private var showsWork: Bool { panelMode == .work && work.showInPanel && !work.availability.isMismatch }
+
+    private func finishChoosingRepos() {
+        choosingRepos = false
+        work.finishChoosingRepos()
+    }
 
     private var title: String {
         if showsWork, case .ready(let login) = work.availability { return "@\(login)" }
@@ -143,7 +154,9 @@ struct PopoverView: View {
     private var subtitle: String? {
         if showsWork {
             if work.availability.needsSetup { return "Not connected yet" }
-            return work.availability.isReady && work.lastUpdated != nil ? work.summary : nil
+            guard work.availability.isReady, work.lastUpdated != nil else { return nil }
+            if workTab == .ci, work.ciRuns != nil { return work.ciSummary(repository: nil, now: .now).subtitle }
+            return work.summary
         }
         return store.snapshot.map { "\($0.totalContributions.formatted()) contributions in the last year" }
     }
@@ -169,11 +182,13 @@ struct PopoverView: View {
                 }
             }
             Spacer()
-            ModeSwitch(
-                mode: Binding(get: { showsWork ? .work : .contributions }, set: { panelMode = $0 }),
-                workDisabledReason: workDisabledReason,
-                showsFailureBadge: work.hasFailures
-            )
+            if work.showInPanel {
+                ModeSwitch(
+                    mode: Binding(get: { showsWork ? .work : .contributions }, set: { panelMode = $0 }),
+                    workDisabledReason: workDisabledReason,
+                    showsFailureBadge: work.hasFailures
+                )
+            }
             let loading = showsWork ? work.isLoading : store.isLoading
             Button {
                 if showsWork {
@@ -188,6 +203,7 @@ struct PopoverView: View {
             .help("Refresh")
             .disabled(loading)
             Button {
+                if choosingRepos { finishChoosingRepos() }
                 showingSettings.toggle()
             } label: {
                 Image(systemName: showingSettings ? "xmark" : "gearshape")
@@ -227,7 +243,13 @@ struct PopoverView: View {
     }
 
     @ViewBuilder private var footer: some View {
-        if showsWork { workFooter } else { contributionsFooter }
+        if showingSettings && choosingRepos {
+            RepoPickerFooter(done: finishChoosingRepos)
+        } else if showsWork {
+            workFooter
+        } else {
+            contributionsFooter
+        }
     }
 
     private var workFooter: some View {
@@ -312,16 +334,14 @@ struct PopoverView: View {
     }
 }
 
-struct StatTile: View {
+struct StatTile<Icon: View>: View {
     let title: String
     let value: String
-    let symbol: String
-    @Environment(\.palette) private var palette
+    @ViewBuilder let icon: Icon
 
     var body: some View {
         HStack(spacing: 10) {
-            Image(systemName: symbol)
-                .foregroundStyle(palette.accent)
+            icon
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
@@ -336,6 +356,22 @@ struct StatTile: View {
         .padding(10)
         .frame(maxWidth: .infinity)
         .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+}
+
+extension StatTile where Icon == AccentSymbol {
+    init(title: String, value: String, symbol: String) {
+        self.init(title: title, value: value) { AccentSymbol(name: symbol) }
+    }
+}
+
+/// An SF Symbol in the contribution accent colour (the original tiles' icon).
+struct AccentSymbol: View {
+    let name: String
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        Image(systemName: name).foregroundStyle(palette.accent)
     }
 }
 

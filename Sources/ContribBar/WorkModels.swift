@@ -69,11 +69,24 @@ enum WorkTab: String, CaseIterable, Identifiable {
 struct PRCheck: Hashable, Sendable {
     enum State: Sendable { case failed, running, passed, skipped }
 
+    /// A check that's in progress (or a commit status that's pending) stops counting as live after this long:
+    /// it's most likely stuck (an offline self-hosted runner, a status nobody will ever report).
+    static let staleAfter: TimeInterval = 3 * 3600
+
     let name: String
     let state: State
     let url: URL?
     let startedAt: Date?
     let completedAt: Date?
+    /// Actually executing: an `IN_PROGRESS` check run, or a `PENDING` commit status. Queued, waiting
+    /// (environment approval) and `EXPECTED` checks are `.running` too, but nothing is happening yet.
+    var isInProgress = false
+
+    /// In progress and started recently. Only these drive fast polling and the menu bar's spinner.
+    func isLive(now: Date) -> Bool {
+        guard isInProgress, let startedAt else { return false }
+        return now.timeIntervalSince(startedAt) < Self.staleAfter
+    }
 
     /// Check run `status`/`conclusion` → state. Cancelled and timed-out runs count as failures, as on github.com;
     /// stale (abandoned for weeks) and skipped ones don't block anything.
@@ -102,17 +115,21 @@ enum CIStatus: Int, Comparable, Sendable {
 
     static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 
-    /// failed > running > passed > none. `rollupState` covers PRs whose individual checks weren't returned.
+    /// failed > running > passed > none. Only the first 50 checks are fetched, so GitHub's own rollup state
+    /// sets the floor: a failure (or a pending check) past those 50 still counts.
     static func of(_ checks: [PRCheck], rollupState: String?) -> CIStatus {
-        if checks.contains(where: { $0.state == .failed }) { return .failed }
-        if checks.contains(where: { $0.state == .running }) { return .running }
-        if checks.contains(where: { $0.state == .passed || $0.state == .skipped }) { return .passed }
-        switch rollupState {
-        case "FAILURE", "ERROR": return .failed
-        case "PENDING", "EXPECTED": return .running
-        case "SUCCESS": return .passed
-        default: return .none
+        let fromChecks: CIStatus =
+            if checks.contains(where: { $0.state == .failed }) { .failed }
+            else if checks.contains(where: { $0.state == .running }) { .running }
+            else if checks.contains(where: { $0.state == .passed || $0.state == .skipped }) { .passed }
+            else { .none }
+        let fromRollup: CIStatus = switch rollupState {
+        case "FAILURE", "ERROR": .failed
+        case "PENDING", "EXPECTED": .running
+        case "SUCCESS": .passed
+        default: .none
         }
+        return max(fromChecks, fromRollup)
     }
 }
 
@@ -187,11 +204,16 @@ struct PullRequest: Identifiable, Hashable, Sendable {
     let rollupState: String?
     /// When your review was last requested (or anyone's, if yours isn't in the timeline).
     let reviewRequestedAt: Date?
+    /// The head commit, whose workflow runs the CI tab shows.
+    var headSHA: String?
+    var headRefName: String?
 
     var id: URL { url }
     var ci: CIStatus { CIStatus.of(checks, rollupState: rollupState) }
     var chip: ReviewChip? { ReviewChip.of(isDraft: isDraft, decision: reviewDecision, mergeable: mergeable, ci: ci) }
     var failedChecks: [PRCheck] { checks.filter { $0.state == .failed } }
+    /// Checks executing right now (not queued, waiting or stuck), which keep polling fast and the menu bar spinning.
+    func liveChecks(now: Date) -> [PRCheck] { checks.filter { $0.isLive(now: now) } }
     var runningChecks: [PRCheck] { checks.filter { $0.state == .running } }
     /// Where the Log button goes: the first failing check's page, else the PR's checks tab.
     var failingLogURL: URL? {

@@ -19,15 +19,17 @@ struct WorkView: View {
                     .labelsHidden()
                     .fixedSize()
                     Spacer(minLength: 0)
-                    if tab == .pullRequests {
-                        PRFilterMenu()
+                    switch tab {
+                    case .pullRequests: PRFilterMenu()
+                    case .ci: CIRepoMenu()
+                    case .deploys: EmptyView()
                     }
                 }
 
                 Group {
                     switch tab {
                     case .pullRequests: PullRequestsView()
-                    case .ci: ComingSoonView(symbol: "gearshape.2", title: "CI runs are coming soon")
+                    case .ci: CIView()
                     case .deploys: ComingSoonView(symbol: "shippingbox", title: "Deploys are coming soon")
                     }
                 }

@@ -115,12 +115,16 @@ private struct SectionHeader: View {
 /// One of your PRs: CI status icon, title, checks summary, review chip, and Log on failures.
 private struct YourPRRow: View {
     let pr: PullRequest
+    @EnvironmentObject private var work: WorkStore
 
     var body: some View {
         PRRow(pr: pr) {
             CIStatusIcon(status: pr.ci)
         } meta: {
-            Text("\(pr.repository) #\(String(pr.number)) · \(checksSummary)\(pr.isDraft ? "" : " · updated \(RelativeAge.string(from: pr.updatedAt))")")
+            // Ticks while a run is live, for its "~1 min left".
+            TimelineView(.periodic(from: .now, by: pr.ci == .running ? 1 : 3600)) { context in
+                Text("\(pr.repository) #\(String(pr.number)) · \(checksSummary(now: context.date))\(pr.isDraft ? "" : " · updated \(RelativeAge.string(from: pr.updatedAt))")")
+            }
         } trailing: {
             if let chip = pr.chip { Chip(chip: chip) }
             if let log = pr.failingLogURL {
@@ -140,15 +144,24 @@ private struct YourPRRow: View {
         }
     }
 
-    private var checksSummary: Text {
+    private func checksSummary(now: Date) -> Text {
         switch pr.ci {
         case .failed:
             let failed = pr.failedChecks.count
             let text = failed > 0 && pr.checkCount > 0 ? "\(failed) of \(pr.checkCount) checks failed" : "checks failed"
             return Text(text).foregroundStyle(StatusTone.failure.text)
         case .running:
-            let running = pr.runningChecks
-            let text = running.count == 1 ? "\(running[0].name) running" : running.isEmpty ? "checks running" : "\(running.count) checks running"
+            // Only checks executing now; queued, waiting-for-approval or stuck ones read as queued.
+            let live = pr.liveChecks(now: now)
+            guard !live.isEmpty else { return Text("checks queued") }
+            var text = live.count == 1 ? "\(live[0].name) running" : "\(live.count) checks running"
+            if let run = work.liveRun(for: pr, now: now) {
+                switch RunEstimate.progress(elapsed: now.timeIntervalSince(run.startedAt), typical: run.typical) {
+                case .remaining(let left, _): text += ", " + RunEstimate.remainingLabel(left)
+                case .over(let over): text += ", " + RunEstimate.overLabel(over)
+                case .elapsed: break
+                }
+            }
             return Text(text).foregroundStyle(StatusTone.running.text)
         case .passed:
             return Text(pr.checkCount == 1 ? "1 check passed" : "all \(pr.checkCount) checks passed")

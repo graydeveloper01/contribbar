@@ -3,6 +3,8 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var store: ContributionStore
+    /// Opens the repo picker, which replaces Settings in the panel.
+    let chooseRepos: () -> Void
     let done: () -> Void
 
     @AppStorage(Appearance.transparencyKey) private var transparency = Appearance.defaultTransparency
@@ -15,6 +17,8 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
+            WorkSettingsSection(chooseRepos: chooseRepos)
+
             GroupBox {
                 VStack(alignment: .leading, spacing: 8) {
                     Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
