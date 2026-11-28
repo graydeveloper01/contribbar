@@ -17,6 +17,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var work: WorkStore?
     private var statusController: StatusController?
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Before launch finishes, so a notification click that launched the app reaches its delegate.
+        Notifier.shared.activate()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Menu bar only — no Dock icon (also covers `swift run`, which has no Info.plist).
         NSApp.setActivationPolicy(.accessory)

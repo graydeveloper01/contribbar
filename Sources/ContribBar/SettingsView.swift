@@ -18,6 +18,7 @@ struct SettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             WorkSettingsSection(chooseRepos: chooseRepos)
+            NotificationSettingsSection()
 
             GroupBox {
                 VStack(alignment: .leading, spacing: 8) {

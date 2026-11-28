@@ -278,7 +278,7 @@ struct PopoverView: View {
                     } else if workTab == .deploys, let repos = work.deployRepos {
                         Text(repos.count == 1 ? "Updated \(time) · 1 watched repo" : "Updated \(time) · \(repos.count) watched repos")
                     } else {
-                        Text(work.isAnythingRunning ? "Updated \(time) · every 20 s while CI runs" : "Updated \(time)")
+                        Text(work.runningDescription.map { "Updated \(time) · every 20 s while \($0)" } ?? "Updated \(time)")
                     }
                 }
             }
