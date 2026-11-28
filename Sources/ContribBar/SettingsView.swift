@@ -62,23 +62,16 @@ struct SettingsView: View {
                         Text("Theme")
                         Spacer()
                         Picker("Theme", selection: $theme) {
-                            ForEach(Theme.glass) { Text($0.title).tag($0) }
-                            Divider()
-                            ForEach(Theme.finishes) { theme in
-                                if let finish = theme.finish {
-                                    Label { Text(theme.title) } icon: { Image(nsImage: finish.swatch) }
-                                        .tag(theme)
-                                }
-                            }
+                            ForEach(Theme.allCases) { Text($0.title).tag($0) }
                         }
-                        .pickerStyle(.menu)
+                        .pickerStyle(.segmented)
                         .labelsHidden()
                         .fixedSize()
                     }
                     HStack {
                         Text("Transparency")
                         Spacer()
-                        Text(theme.finish != nil ? "Solid finish" : transparency.formatted(.percent.precision(.fractionLength(0))))
+                        Text(transparency.formatted(.percent.precision(.fractionLength(0))))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
@@ -89,7 +82,6 @@ struct SettingsView: View {
                     } maximumValueLabel: {
                         Text("Clear").font(.caption).foregroundStyle(.secondary)
                     }
-                    .disabled(theme.finish != nil)  // a solid finish has no glass to see through
                 }
                 .padding(6)
             } label: {

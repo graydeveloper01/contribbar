@@ -19,6 +19,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Menu bar only — no Dock icon (also covers `swift run`, which has no Info.plist).
         NSApp.setActivationPolicy(.accessory)
+        Theme.dropUnknownSavedValue()  // before any view or KVO observer reads it
         let store = ContributionStore()
         self.store = store
         statusController = StatusController(store: store)

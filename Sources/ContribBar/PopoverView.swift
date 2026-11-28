@@ -28,26 +28,10 @@ enum Appearance {
 }
 
 enum Theme: String, CaseIterable, Identifiable {
-    // Liquid Glass
     case system, light, dark
-    // Solid finishes instead of glass
-    case cobalt, fireOpal, emerald, sand
 
     var id: Self { self }
-    static let glass: [Theme] = [.system, .light, .dark]
-    static let finishes: [Theme] = [.cobalt, .fireOpal, .emerald, .sand]
-
-    var title: String { finish?.name ?? rawValue.capitalized }
-
-    var finish: Finish? {
-        switch self {
-        case .system, .light, .dark: nil
-        case .cobalt: .cobalt
-        case .fireOpal: .fireOpal
-        case .emerald: .emerald
-        case .sand: .sand
-        }
-    }
+    var title: String { rawValue.capitalized }
 
     /// nil means "inherit the system appearance".
     var nsAppearance: NSAppearance? {
@@ -55,7 +39,14 @@ enum Theme: String, CaseIterable, Identifiable {
         case .system: nil
         case .light: NSAppearance(named: .aqua)
         case .dark: NSAppearance(named: .darkAqua)
-        case .cobalt, .fireOpal, .emerald, .sand: finish?.appearance
+        }
+    }
+
+    /// Removes a saved theme this version doesn't know (one an older version offered), so the panel,
+    /// the Settings picker and the KVO mirror all agree on `.system`.
+    static func dropUnknownSavedValue(in defaults: UserDefaults = .standard) {
+        if let saved = defaults.string(forKey: Appearance.themeKey), Theme(rawValue: saved) == nil {
+            defaults.removeObject(forKey: Appearance.themeKey)
         }
     }
 }
@@ -82,7 +73,6 @@ struct PopoverView: View {
     @EnvironmentObject private var store: ContributionStore
     @AppStorage("selectedTab") private var tab: Tab = .today
     @AppStorage(Appearance.transparencyKey) private var transparency = Appearance.defaultTransparency
-    @AppStorage(Appearance.themeKey) private var theme: Theme = .system
     @AppStorage(Granularity.key) private var granularity: Granularity = .daily
     @State private var showingSettings = false
 
@@ -125,7 +115,12 @@ struct PopoverView: View {
         }
         .padding(Self.padding)
         .frame(width: Self.width)
-        .modifier(PanelFinish(finish: theme.finish, transparency: transparency))
+        // Transparency = how much of the solid backing sits on top of the clear glass.
+        .background(
+            Color(nsColor: .windowBackgroundColor).opacity(1 - transparency),
+            in: .rect(cornerRadius: Appearance.cornerRadius)
+        )
+        .glassEffect(.clear, in: .rect(cornerRadius: Appearance.cornerRadius))
     }
 
     private var header: some View {
@@ -228,36 +223,6 @@ struct PopoverView: View {
             .keyboardShortcut("q")
         }
         .buttonStyle(.glass)
-    }
-}
-
-/// The panel's backing: Liquid Glass under an adjustable solid layer, or a solid finish with engraved ink.
-/// Modifiers stay in place for both (only their values change), so switching themes keeps view state.
-private struct PanelFinish: ViewModifier {
-    let finish: Finish?
-    let transparency: Double
-
-    func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: Appearance.cornerRadius)
-        content
-            .foregroundStyle(
-                finish.map { AnyShapeStyle($0.inkPrimary) } ?? AnyShapeStyle(.primary),
-                finish.map { AnyShapeStyle($0.inkSecondary) } ?? AnyShapeStyle(.secondary),
-                finish.map { AnyShapeStyle($0.inkTertiary) } ?? AnyShapeStyle(.tertiary)
-            )
-            // Engraved into the plate: an edge in shadow above, one catching light below.
-            .shadow(color: finish?.engraveAbove ?? .clear, radius: 0, y: -1)
-            .shadow(color: finish?.engraveBelow ?? .clear, radius: 0, y: 1)
-            .environment(\.palette, ContributionPalette(finish: finish))
-            .background {
-                if let finish {
-                    FinishPlate(finish: finish, cornerRadius: Appearance.cornerRadius)
-                } else {
-                    // Transparency = how much of the solid backing sits on top of the clear glass.
-                    shape.fill(Color(nsColor: .windowBackgroundColor).opacity(1 - transparency))
-                }
-            }
-            .glassEffect(finish == nil ? .clear : .identity, in: shape)
     }
 }
 
