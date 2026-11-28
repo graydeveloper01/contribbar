@@ -55,7 +55,7 @@ In Work mode the menu bar shows one dot per open PR of yours, up to 6, worst fir
 
 **Notifications** (optional, per type in Settings) tell you when CI fails on your PR, your PR is ready to merge, changes are requested, someone requests your review, a deploy needs your approval, or (off by default) a deploy finishes. They fire only when something changes, never for what's already there when ContribBar starts. Clicking one opens it on GitHub. macOS asks for permission the first time Work loads.
 
-Work is **read-only**: there are no re-run, approve or merge buttons. Everything links to github.com. Settings lets you hide Work entirely and choose which repos CI and Deploys watch (by default, up to 10 repos with workflows: the most recently pushed of those you pushed to in the last 30 days). With more than 10 chosen, CI checks 10 of them per refresh, taking turns, so their runs can lag behind.
+Work is **read-only**: there are no re-run, approve or merge buttons. Everything links to github.com. Settings lets you hide Work entirely and choose which repos CI and Deploys watch, from those you own, collaborate on or reach through an organization you belong to (by default, up to 10 repos with workflows: the most recently pushed of those pushed to in the last 30 days). With more than 10 chosen, CI checks 10 of them per refresh, taking turns, so their runs can lag behind.
 
 Other features:
 
