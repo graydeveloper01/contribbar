@@ -61,6 +61,11 @@ extension UserDefaults {
     @objc dynamic var granularity: String {
         string(forKey: Granularity.key) ?? Granularity.daily.rawValue
     }
+
+    /// KVO-observable mirror of `PanelMode.key`, so the menu bar can follow the panel's mode switch.
+    @objc dynamic var panelMode: String {
+        string(forKey: PanelMode.key) ?? PanelMode.contributions.rawValue
+    }
 }
 
 struct PopoverView: View {
@@ -71,7 +76,9 @@ struct PopoverView: View {
     static let bodyHeight: CGFloat = 290
 
     @EnvironmentObject private var store: ContributionStore
+    @EnvironmentObject private var work: WorkStore
     @AppStorage("selectedTab") private var tab: Tab = .today
+    @AppStorage(PanelMode.key) private var panelMode: PanelMode = .contributions
     @AppStorage(Appearance.transparencyKey) private var transparency = Appearance.defaultTransparency
     @AppStorage(Granularity.key) private var granularity: Granularity = .daily
     @State private var showingSettings = false
@@ -87,6 +94,8 @@ struct PopoverView: View {
                         SettingsView { showingSettings = false }
                     }
                     .scrollBounceBehavior(.basedOnSize)
+                } else if showsWork {
+                    WorkView()
                 } else {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack(spacing: 12) {
@@ -123,26 +132,61 @@ struct PopoverView: View {
         .glassEffect(.clear, in: .rect(cornerRadius: Appearance.cornerRadius))
     }
 
+    /// Work mode, unless Work is turned off for another account (then the store also resets the saved mode).
+    private var showsWork: Bool { panelMode == .work && !work.availability.isMismatch }
+
+    private var title: String {
+        if showsWork, case .ready(let login) = work.availability { return "@\(login)" }
+        return store.snapshot.map { "@\($0.login)" } ?? "GitHub Contributions"
+    }
+
+    private var subtitle: String? {
+        if showsWork {
+            if work.availability.needsSetup { return "Not connected yet" }
+            return work.availability.isReady && work.lastUpdated != nil ? work.summary : nil
+        }
+        return store.snapshot.map { "\($0.totalContributions.formatted()) contributions in the last year" }
+    }
+
+    /// Tooltip for the disabled Work button, naming whichever setting shows the other account.
+    private var workDisabledReason: String? {
+        guard case .accountMismatch(let login) = work.availability else { return nil }
+        let fix = store.username != nil
+            ? "Clear the username in Settings to turn them on."
+            : "Remove the saved token in Settings to turn them on."
+        return "Pull requests, CI and deploys use your GitHub CLI account (@\(login)). \(fix)"
+    }
+
     private var header: some View {
         HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(store.snapshot.map { "@\($0.login)" } ?? "GitHub Contributions")
+                Text(title)
                     .font(.headline)
-                if let snapshot = store.snapshot {
-                    Text("\(snapshot.totalContributions.formatted()) contributions in the last year")
+                if let subtitle {
+                    Text(subtitle)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
             }
             Spacer()
+            ModeSwitch(
+                mode: Binding(get: { showsWork ? .work : .contributions }, set: { panelMode = $0 }),
+                workDisabledReason: workDisabledReason,
+                showsFailureBadge: work.hasFailures
+            )
+            let loading = showsWork ? work.isLoading : store.isLoading
             Button {
-                Task { await store.refresh() }
+                if showsWork {
+                    work.availability.needsSetup ? work.checkAgain() : work.pollNow()
+                } else {
+                    Task { await store.refresh() }
+                }
             } label: {
                 Image(systemName: "arrow.clockwise")
-                    .symbolEffect(.rotate, isActive: store.isLoading)
+                    .symbolEffect(.rotate, isActive: loading)
             }
             .help("Refresh")
-            .disabled(store.isLoading)
+            .disabled(loading)
             Button {
                 showingSettings.toggle()
             } label: {
@@ -182,7 +226,54 @@ struct PopoverView: View {
         }
     }
 
-    private var footer: some View {
+    @ViewBuilder private var footer: some View {
+        if showsWork { workFooter } else { contributionsFooter }
+    }
+
+    private var workFooter: some View {
+        HStack(spacing: 8) {
+            Group {
+                if work.availability.needsSetup {
+                    Text("Step 1 failing? [Install GitHub CLI](https://cli.github.com)")
+                } else if let error = work.errorMessage, work.lastUpdated != nil {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .help(error)
+                } else if work.isLoading && work.lastUpdated == nil {
+                    Text("Refreshing…")
+                } else if let updated = work.lastUpdated {
+                    let time = updated.formatted(date: .omitted, time: .shortened)
+                    Text(work.isAnythingRunning ? "Updated \(time) · every 20 s while CI runs" : "Updated \(time)")
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+
+            Spacer()
+
+            if !work.availability.needsSetup {
+                Button {
+                    NSWorkspace.shared.open(URL(string: "https://github.com/pulls")!)
+                } label: {
+                    Label("Open on GitHub", systemImage: "arrow.up.right")
+                }
+            }
+            quitButton
+        }
+        .buttonStyle(.glass)
+    }
+
+    private var quitButton: some View {
+        Button {
+            NSApp.terminate(nil)
+        } label: {
+            Label("Quit", systemImage: "power")
+        }
+        .keyboardShortcut("q")
+    }
+
+    private var contributionsFooter: some View {
         HStack(spacing: 8) {
             Group {
                 if let error = store.errorMessage, store.snapshot != nil {
@@ -215,12 +306,7 @@ struct PopoverView: View {
                     Label("GitHub Profile", systemImage: "arrow.up.right")
                 }
             }
-            Button {
-                NSApp.terminate(nil)
-            } label: {
-                Label("Quit", systemImage: "power")
-            }
-            .keyboardShortcut("q")
+            quitButton
         }
         .buttonStyle(.glass)
     }

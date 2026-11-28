@@ -56,23 +56,8 @@ enum TokenStore {
         SecItemDelete(baseQuery as CFDictionary)
     }
 
-    /// GUI apps don't inherit the shell PATH, so look in the usual install locations.
+    /// Same lookup as the Work section (usual install locations, then the login shell). Blocking.
     static func ghCLIToken() -> String? {
-        let candidates = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"]
-        guard let path = candidates.first(where: FileManager.default.isExecutableFile(atPath:)) else {
-            return nil
-        }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = ["auth", "token"]
-        let output = Pipe()
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else { return nil }
-        let token = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return token.isEmpty ? nil : token
+        GitHubCLI.executablePath().flatMap(GitHubCLI.readToken(path:))
     }
 }

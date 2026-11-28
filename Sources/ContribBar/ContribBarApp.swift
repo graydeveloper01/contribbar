@@ -14,6 +14,7 @@ struct ContribBarApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var store: ContributionStore?
+    private var work: WorkStore?
     private var statusController: StatusController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -22,6 +23,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Theme.dropUnknownSavedValue()  // before any view or KVO observer reads it
         let store = ContributionStore()
         self.store = store
-        statusController = StatusController(store: store)
+        let work = WorkStore(contributions: store)
+        self.work = work
+        statusController = StatusController(store: store, work: work)
     }
 }
