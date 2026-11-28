@@ -1,8 +1,9 @@
 import AppKit
 
 /// Draws the menu bar item in Work mode (`MenuBarWork.dc.html`) and the Contributions-mode status glyph
-/// (`MenuBar.dc.html`). Images draw lazily, so the ink, red and blue resolve against the menu bar's appearance.
-/// Only failure (red) and "needs you" (blue) are coloured; everything else uses the menu bar's ink.
+/// (`MenuBar.dc.html`). Images draw lazily, so the ink and colours resolve against the menu bar's appearance.
+/// Colour only where the mockup has it: failed (red) and passed (green) PR dots, and "needs you" (blue).
+/// Running, queued and no-checks dots, and the Contributions-mode glyph's "ready" check, use the menu bar's ink.
 enum WorkMenuBarIcon {
     static let height: CGFloat = 18
     static let dot: CGFloat = 6
@@ -12,6 +13,7 @@ enum WorkMenuBarIcon {
     static let spinPeriod: TimeInterval = 1.1
 
     static let failure = Palette.dynamicNSColor(light: 0xE5333F, dark: 0xFF453A)
+    static let passed = Palette.dynamicNSColor(light: 0x2DA44E, dark: 0x3FB950)
     static let needsYou = Palette.dynamicNSColor(light: 0x0A6CDB, dark: 0x58A6FF)
 
     private static var font: NSFont { NSFont.monospacedDigitSystemFont(ofSize: NSFont.menuBarFont(ofSize: 0).pointSize, weight: .regular) }
@@ -127,7 +129,11 @@ enum WorkMenuBarIcon {
 
     private static func drawDot(_ item: WorkMenuBarState.Dot, in rect: NSRect, spin: Double) {
         let ink = NSColor.labelColor
-        let color = item.status == .failed ? failure : ink
+        let color = switch item.status {
+        case .failed: failure
+        case .passed: passed
+        case .running, .pending, .none: ink
+        }
         if item.halo {
             color.withAlphaComponent(0.3).setFill()
             NSBezierPath(ovalIn: rect.insetBy(dx: -1.5, dy: -1.5)).fill()
@@ -137,14 +143,15 @@ enum WorkMenuBarIcon {
             color.setFill()
             NSBezierPath(ovalIn: rect).fill()
         case .running:
-            drawSpinner(in: rect.insetBy(dx: 0.6, dy: 0.6), lineWidth: 1.2, spin: spin)
+            drawSpinner(in: rect.insetBy(dx: 0.65, dy: 0.65), lineWidth: 1.3, spin: spin)
         case .pending:
             // Queued or waiting: a still, faint ring with a short arc, like a paused spinner.
-            drawSpinner(in: rect.insetBy(dx: 0.6, dy: 0.6), lineWidth: 1.2, spin: 0, arcAlpha: 0.55)
+            drawSpinner(in: rect.insetBy(dx: 0.65, dy: 0.65), lineWidth: 1.3, spin: 0, arcAlpha: 0.55)
         case .none:
-            let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 0.6, dy: 0.6))
-            ring.lineWidth = 1.1
-            ink.withAlphaComponent(0.7).setStroke()
+            // No checks: a small, thin, faint ring, so it can't pass for a spinner at menu bar size.
+            let ring = NSBezierPath(ovalIn: rect.insetBy(dx: 1.4, dy: 1.4))
+            ring.lineWidth = 0.9
+            ink.withAlphaComponent(0.45).setStroke()
             ring.stroke()
         }
     }

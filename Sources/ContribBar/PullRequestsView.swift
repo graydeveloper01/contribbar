@@ -119,7 +119,7 @@ private struct YourPRRow: View {
 
     var body: some View {
         PRRow(pr: pr) {
-            CIStatusIcon(status: pr.ci)
+            CIStatusIcon(status: pr.ci, queued: pr.isQueued(now: .now))
         } meta: {
             // Ticks while a run is live, for its "~1 min left".
             TimelineView(.periodic(from: .now, by: pr.ci == .running ? 1 : 3600)) { context in

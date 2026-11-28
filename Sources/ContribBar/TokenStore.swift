@@ -24,10 +24,10 @@ enum TokenStore {
         ]
     }
 
-    /// Blocking (may spawn `gh`) — call off the main thread.
-    static func resolve() -> ResolvedToken? {
+    /// May run `gh` (on its own queue, shared with the Work section's lookup).
+    static func resolve() async -> ResolvedToken? {
         if let token = saved() { return ResolvedToken(token: token, source: .keychain) }
-        if let token = ghCLIToken() { return ResolvedToken(token: token, source: .ghCLI) }
+        if let token = await ghCLIToken() { return ResolvedToken(token: token, source: .ghCLI) }
         return nil
     }
 
@@ -56,8 +56,9 @@ enum TokenStore {
         SecItemDelete(baseQuery as CFDictionary)
     }
 
-    /// Same lookup as the Work section (usual install locations, then the login shell). Blocking.
-    static func ghCLIToken() -> String? {
-        GitHubCLI.executablePath().flatMap(GitHubCLI.readToken(path:))
+    /// Same lookup as the Work section (usual install locations, then the login shell; github.com's token only).
+    static func ghCLIToken() async -> String? {
+        guard case .installed(_, .token(let token)) = await GitHubCLI.readLocal() else { return nil }
+        return token
     }
 }

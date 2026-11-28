@@ -81,7 +81,7 @@ final class StatusController: NSObject {
             let state = cachedWorkState?.state
             let summary = state?.summary ?? (work.availability.needsSetup
                 ? "Pull requests: the GitHub CLI isn't connected yet."
-                : "Pull requests: loading…")
+                : work.ghTimedOutPath != nil ? "Pull requests: the GitHub CLI didn't respond." : "Pull requests: loading…")
             let image = WorkMenuBarIcon.image(for: state, spin: spin)
             image.accessibilityDescription = summary
             button.image = image

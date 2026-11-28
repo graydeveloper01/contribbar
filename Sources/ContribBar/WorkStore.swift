@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import os
 import SwiftUI
 
 /// State for the Work section: whether it's available (via the GitHub CLI), pull requests, CI runs and chosen repos.
@@ -25,6 +26,11 @@ final class WorkStore: ObservableObject {
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var isLoading = false
     @Published private(set) var errorMessage: String?
+    /// The last poll mostly worked, but some of it errored (a SAML-protected org, a repo's runs): the footer
+    /// says so while the panel keeps showing the last known data for those parts.
+    @Published private(set) var partialWarning: String?
+    /// gh is installed here but didn't answer in time (a Keychain prompt, say). Availability stays `.checking`.
+    @Published private(set) var ghTimedOutPath: String?
     /// Every watched workflow run (your PRs' head commits and chosen repos' default branches), with jobs
     /// and typical durations attached where known. nil until CI has loaded once.
     @Published private(set) var ciRuns: [CIRun]?
@@ -54,12 +60,22 @@ final class WorkStore: ObservableObject {
         }
     }
 
+    private static let log = Logger(subsystem: "local.contribbar", category: "work")
+
+    private weak var contributions: ContributionStore?
     private var cliStatus: GitHubCLI.Status?
+    /// Set by a re-check, so a refresh already asking gh doesn't count as having answered it.
+    private var cliRecheckPending = false
     private var contributionsLogin: String?
     private var loop: Task<Void, Never>?
     private var sleeper: Task<Void, Never>?
     private var kickPending = false
     private var wakeObserver: NSObjectProtocol?
+    private var wakeKick: Task<Void, Never>?
+    /// Refreshes in a row that failed because the network was down; they retry sooner, backing off.
+    private var offlineAttempts = 0
+    /// Bumped whenever the account's data is cleared, so a refresh started for the old account can't store its results.
+    private var accountGeneration = 0
     private var subscriptions: Set<AnyCancellable> = []
     private let restCache = RESTCache()
     /// Typical durations by workflow, refreshed about hourly (nil value: no successful runs yet).
@@ -73,6 +89,7 @@ final class WorkStore: ObservableObject {
     private var chosenEdited = false
 
     init(contributions: ContributionStore) {
+        self.contributions = contributions
         updateChosen()
         if Self.isDemo {
             loadDemo()
@@ -83,15 +100,41 @@ final class WorkStore: ObservableObject {
             .map { $0?.login }
             .removeDuplicates()
             .sink { [weak self] login in
-                self?.contributionsLogin = login
-                self?.updateAvailability()
+                MainActor.assumeIsolated { self?.contributionsLoginChanged(login) }
             }
             .store(in: &subscriptions)
         startLoop()
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.pollNow() }
+            MainActor.assumeIsolated { self?.pollAfterWake() }
+        }
+    }
+
+    /// After `gh auth switch`, Contributions (which read gh's token on each refresh) show the new account, while
+    /// Work still holds the old account's token, which keeps working. So when Contributions' account changes and
+    /// it came from gh, ask gh again instead of calling it a mismatch.
+    private func contributionsLoginChanged(_ login: String?) {
+        contributionsLogin = login
+        if let login, let contributions, contributions.tokenSource == .ghCLI, contributions.username == nil,
+           case .signedIn(let account) = cliStatus, account.login.caseInsensitiveCompare(login) != .orderedSame {
+            GitHubCLI.dropCachedToken()
+            cliStatus = nil
+            cliRecheckPending = true
+            setAvailability(.checking)  // not a mismatch (which would switch the panel out of Work mode) while gh is asked
+            pollNow()
+            return
+        }
+        updateAvailability()
+    }
+
+    /// The network is rarely back the moment the Mac wakes.
+    private func pollAfterWake() {
+        wakeKick?.cancel()
+        wakeKick = Task { [weak self] in
+            try? await Task.sleep(for: GitHubClient.wakeDelay)
+            guard !Task.isCancelled else { return }
+            self?.pollNow()
         }
     }
 
@@ -157,24 +200,42 @@ final class WorkStore: ObservableObject {
         return text
     }
 
-    private var pollInterval: Duration { isAnythingRunning ? Self.fastInterval : Self.slowInterval }
+    /// The regular pace, or sooner (backing off) while the network is down.
+    private var pollInterval: Duration {
+        if offlineAttempts > 0 { return GitHubClient.offlineRetryDelay(attempt: offlineAttempts - 1) }
+        return isAnythingRunning ? Self.fastInterval : Self.slowInterval
+    }
 
     // MARK: Refreshing
 
-    /// Panel opened: re-check gh while it isn't set up, then refresh data older than ~15 s.
+    /// Panel opened: ask gh again while Work isn't set up or is turned off for another account (gh's account
+    /// may have changed), then refresh data older than ~15 s.
     func refreshIfStale(olderThan seconds: TimeInterval = 15) {
         guard !Self.isDemo, showInPanel else { return }
-        if availability.needsSetup || availability == .checking { return checkAgain() }
+        if availability == .checking && isLoading { return }  // the first check is still running
+        if availability.isMismatch, let contributions, contributions.tokenSource == .ghCLI, contributions.username == nil {
+            // Both sides read gh's token; whichever is behind catches up.
+            Task { await contributions.refresh() }
+        }
+        if availability.needsSetup || availability == .checking || availability.isMismatch { return recheck() }
         guard availability.isReady else { return }
         if let lastUpdated, Date.now.timeIntervalSince(lastUpdated) < seconds { return }
         pollNow()
     }
 
-    /// "Check again": look for gh from scratch (it may have just been installed or signed in), then refresh.
+    /// "Check again" (and the refresh button while not set up): look for gh from scratch, in case it was just
+    /// installed or moved, then refresh.
     func checkAgain() {
         guard !Self.isDemo else { return }
         GitHubCLI.resetLookup()
+        recheck()
+    }
+
+    /// Run gh again, keeping where it was found (or that the login shell didn't know it).
+    private func recheck() {
+        GitHubCLI.dropCachedToken()
         cliStatus = nil
+        cliRecheckPending = true
         pollNow()
     }
 
@@ -201,20 +262,25 @@ final class WorkStore: ObservableObject {
     }
 
     /// Fetches pull requests when Work is ready. gh itself only runs when its state is unknown:
-    /// at launch, after "Check again", or after a 401.
+    /// at launch, after a re-check (panel opened while not ready, "Check again"), or after a 401.
     func refresh() async {
         guard !Self.isDemo, showInPanel, !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
 
         do {
-            if cliStatus == nil { try await updateCLIStatus() }
+            if cliStatus == nil || cliRecheckPending {
+                cliRecheckPending = false
+                try await updateCLIStatus()
+            }
             guard case .signedIn(let account) = cliStatus, availability.isReady else {
                 errorMessage = nil
+                offlineAttempts = 0
                 return
             }
+            var warnings: [String]
             do {
-                try await fetch(token: account.token)
+                warnings = try await fetch(token: account.token)
             } catch GitHubClient.ClientError.unauthorized {
                 // The cached token was revoked or rotated: read gh's token again, once, then report what we find.
                 GitHubCLI.dropCachedToken()
@@ -223,12 +289,25 @@ final class WorkStore: ObservableObject {
                     errorMessage = nil
                     return
                 }
-                try await fetch(token: account.token)
+                warnings = try await fetch(token: account.token)
             }
             errorMessage = nil
+            partialWarning = warnings.isEmpty ? nil : warnings.joined(separator: "\n")
+            offlineAttempts = 0
+        } catch is AccountChanged {
+            // Its results were dropped; the next refresh is already queued.
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.message(for: error)
+            offlineAttempts = GitHubClient.isOffline(error) ? offlineAttempts + 1 : 0
         }
+    }
+
+    /// GitHub's 401 text tells you to update the token in Settings, which is the Contributions token.
+    nonisolated static func message(for error: Error) -> String {
+        if case GitHubClient.ClientError.unauthorized = error {
+            return "GitHub CLI's login was rejected. Run “gh auth login” again."
+        }
+        return error.localizedDescription
     }
 
     private func updateCLIStatus() async throws {
@@ -237,17 +316,33 @@ final class WorkStore: ObservableObject {
         updateAvailability()
     }
 
-    private func fetch(token: String) async throws {
+    /// A refresh that started for an account that's since been replaced.
+    private struct AccountChanged: Error {}
+
+    private func ensureSameAccount(_ generation: Int) throws {
+        guard generation == accountGeneration else { throw AccountChanged() }
+    }
+
+    /// Returns what errored along the way without failing the whole refresh.
+    private func fetch(token: String) async throws -> [String] {
+        let generation = accountGeneration
         let client = WorkClient(token: token, cache: restCache)
         let before = Dictionary(sections.yours.map { ($0.id, $0.ci) }, uniquingKeysWith: { a, _ in a })
-        pullRequests = try await client.fetchPullRequests(includeInvolved: filters.involves, previous: pullRequests)
+        let result = try await client.fetchPullRequests(includeInvolved: filters.involves, previous: pullRequests)
+        try ensureSameAccount(generation)
+        if result.droppedNodes > 0 {
+            Self.log.debug("Pull requests: \(result.droppedNodes, privacy: .public) nodes were null or didn't decode")
+        }
+        pullRequests = result.lists
         noteFinishedChecks(before: before)
         lastUpdated = .now
+        var warnings = result.errors.isEmpty ? [] : ["Some pull requests couldn't be loaded: \(result.errors[0])"]
 
         if repoList.map({ Date.now.timeIntervalSince($0.fetchedAt) > 3600 }) ?? true {
-            try await loadRepos(client)
+            try await loadRepos(client, generation: generation)
         }
-        try await fetchCI(client)
+        warnings += try await fetchCI(client, generation: generation)
+        return warnings
     }
 
     /// PRs whose checks were running last time and aren't now get a halo in the menu bar for a while.
@@ -265,7 +360,8 @@ final class WorkStore: ObservableObject {
 
     /// Runs for your PRs' head commits and your chosen repos' default branches, then jobs for the ones shown
     /// and typical durations, each within a per-refresh budget. Unchanged REST responses cost nothing (ETags).
-    private func fetchCI(_ client: WorkClient) async throws {
+    /// Returns a warning when some (not all) targets failed.
+    private func fetchCI(_ client: WorkClient, generation: Int) async throws -> [String] {
         let now = Date.now
         let calendar = Calendar.current
         // A PR that's passed and hasn't changed today has no runs the tab would show.
@@ -306,6 +402,7 @@ final class WorkStore: ObservableObject {
         }
         // Nothing came back at all (offline, rate limited): keep showing the last runs and report it.
         if !results.isEmpty, failures.count == results.count, let first = failures.first { throw first }
+        try ensureSameAccount(generation)
         runsByTarget = byTarget
 
         // One entry per run; a run found through a PR keeps its PR number.
@@ -316,7 +413,10 @@ final class WorkStore: ObservableObject {
         var list = Array(runs.values)
         try await attachJobs(&list, client: client, now: now)
         try await attachTypicals(&list, client: client, now: now)
+        try ensureSameAccount(generation)
         ciRuns = list
+        guard let failure = failures.first else { return [] }
+        return ["Some CI runs couldn't be loaded: \(Self.message(for: failure))"]
     }
 
     private func attachJobs(_ runs: inout [CIRun], client: WorkClient, now: Date) async throws {
@@ -439,35 +539,65 @@ final class WorkStore: ObservableObject {
     func loadReposIfNeeded(maxAge: TimeInterval = 300) {
         guard !Self.isDemo, !isLoadingRepos, case .signedIn(let account) = cliStatus, availability.isReady else { return }
         if let repoList, Date.now.timeIntervalSince(repoList.fetchedAt) < maxAge { return }
-        Task { try? await loadRepos(WorkClient(token: account.token, cache: restCache)) }
+        let generation = accountGeneration
+        Task { try? await loadRepos(WorkClient(token: account.token, cache: restCache), generation: generation) }
     }
 
     /// A failure keeps the previous list; only a rejected token is passed on.
-    private func loadRepos(_ client: WorkClient) async throws {
+    private func loadRepos(_ client: WorkClient, generation: Int) async throws {
         isLoadingRepos = true
         defer { isLoadingRepos = false }
         do {
-            repoList = try await client.repositories()
+            let list = try await client.repositories()
+            try ensureSameAccount(generation)
+            repoList = list
             repoError = nil
             updateChosen()
         } catch GitHubClient.ClientError.unauthorized {
             throw GitHubClient.ClientError.unauthorized
+        } catch is AccountChanged {
+            throw AccountChanged()
         } catch {
-            repoError = error.localizedDescription
+            repoError = Self.message(for: error)
         }
     }
 
     private func updateAvailability() {
         guard let cliStatus else { return }
-        let next = WorkAvailability.resolve(cliStatus, contributionsLogin: contributionsLogin)
+        if case .timedOut(let path) = cliStatus { ghTimedOutPath = path } else if ghTimedOutPath != nil { ghTimedOutPath = nil }
+        setAvailability(WorkAvailability.resolve(cliStatus, contributionsLogin: contributionsLogin))
+    }
+
+    private func setAvailability(_ next: WorkAvailability) {
         guard next != availability else { return }
-        let wasReady = availability.isReady
+        let previous = availability
         availability = next
+        // Leaving "ready" (signed out, another account, or re-checking after `gh auth switch`): the old account's
+        // PRs and runs must never show under the new one, not even until the next poll replaces them.
+        if previous.isReady { clearAccountData() }
         // Work just got turned off for another account: don't leave the panel (or menu bar) in Work mode.
         if next.isMismatch, UserDefaults.standard.string(forKey: PanelMode.key) == PanelMode.work.rawValue {
             UserDefaults.standard.set(PanelMode.contributions.rawValue, forKey: PanelMode.key)
         }
-        if next.isReady && !wasReady && !isLoading { pollNow() }
+        if next.isReady && !previous.isReady && !isLoading { pollNow() }
+    }
+
+    private func clearAccountData() {
+        accountGeneration += 1
+        pullRequests = PullRequestLists()
+        ciRuns = nil
+        lastUpdated = nil
+        errorMessage = nil
+        partialWarning = nil
+        finishedAt = [:]
+        repoList = nil
+        repoError = nil
+        runsByTarget = [:]
+        finishedJobs = [:]
+        runningJobs = [:]
+        typicals = [:]
+        restCache.removeAll()
+        updateChosen()
     }
 
     func resetFilters() { filters = .defaults }
