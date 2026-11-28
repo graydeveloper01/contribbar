@@ -34,6 +34,37 @@ extension EnvironmentValues {
     @Entry var palette: ContributionPalette = .github
 }
 
+/// Work-section status colours: GitHub's own, with darker light-mode shades so text stays readable.
+enum StatusTone {
+    case failure, running, success
+
+    /// Icons and dots.
+    var fill: Color {
+        switch self {
+        case .failure: Palette.dynamic(light: 0xD1242F, dark: 0xF85149)
+        case .running: Palette.dynamic(light: 0xBF8700, dark: 0xE3B341)
+        case .success: Palette.dynamic(light: 0x1A7F37, dark: 0x2EA043)
+        }
+    }
+
+    /// Text and chips.
+    var text: Color {
+        switch self {
+        case .failure: Palette.dynamic(light: 0xCF222E, dark: 0xFF7B72)
+        case .running: Palette.dynamic(light: 0x9A6700, dark: 0xE3B341)
+        case .success: Palette.dynamic(light: 0x1A7F37, dark: 0x56D364)
+        }
+    }
+}
+
+extension Palette {
+    static func dynamic(light: UInt32, dark: UInt32) -> Color {
+        Color(nsColor: NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(hex: dark) : NSColor(hex: light)
+        })
+    }
+}
+
 private extension NSColor {
     convenience init(hex: UInt32) {
         self.init(

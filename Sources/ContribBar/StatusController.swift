@@ -7,6 +7,7 @@ import SwiftUI
 @MainActor
 final class StatusController: NSObject {
     private let store: ContributionStore
+    private let work: WorkStore
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let panel: GlassPanel
     private var snapshotSubscription: AnyCancellable?
@@ -15,9 +16,10 @@ final class StatusController: NSObject {
     private var clickMonitor: Any?
     private var lastHidden = Date.distantPast
 
-    init(store: ContributionStore) {
+    init(store: ContributionStore, work: WorkStore) {
         self.store = store
-        panel = GlassPanel(content: PopoverView().environmentObject(store))
+        self.work = work
+        panel = GlassPanel(content: PopoverView().environmentObject(store).environmentObject(work))
         super.init()
 
         if let button = statusItem.button {
@@ -68,6 +70,7 @@ final class StatusController: NSObject {
 
     private func showPanel() {
         Task { await store.refreshIfStale() }
+        work.refreshIfStale()
         reposition()
         NSApp.activate()
         panel.makeKeyAndOrderFront(nil)
