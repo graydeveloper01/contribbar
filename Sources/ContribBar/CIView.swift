@@ -105,7 +105,7 @@ private struct CIRunRow: View {
     var body: some View {
         HStack(spacing: 10) {
             Button {
-                NSWorkspace.shared.open(run.url)
+                WebLink.open(run.url)
             } label: {
                 HStack(spacing: 10) {
                     statusIcon
@@ -138,7 +138,7 @@ private struct CIRunRow: View {
 
             if failed, let log = run.jobs?.logURL {
                 Button {
-                    NSWorkspace.shared.open(log)
+                    WebLink.open(log)
                 } label: {
                     HStack(spacing: 3) {
                         Text("Log")

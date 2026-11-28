@@ -223,6 +223,8 @@ struct PullRequest: Identifiable, Hashable, Sendable {
     /// The head commit, whose workflow runs the CI tab shows.
     var headSHA: String?
     var headRefName: String?
+    /// Its checks errored and never loaded this session, so `checks` stand in for unknown ones.
+    var checksIncomplete = false
 
     var id: URL { url }
     var ci: CIStatus { CIStatus.of(checks, rollupState: rollupState) }
@@ -235,7 +237,7 @@ struct PullRequest: Identifiable, Hashable, Sendable {
     /// Where the Log button goes: the first failing check's page, else the PR's checks tab.
     var failingLogURL: URL? {
         guard ci == .failed else { return nil }
-        return failedChecks.lazy.compactMap(\.url).first ?? url.appending(path: "checks")
+        return failedChecks.lazy.compactMap(\.url).first(where: WebLink.isSafe) ?? url.appending(path: "checks")
     }
 }
 

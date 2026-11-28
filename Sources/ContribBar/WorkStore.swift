@@ -25,6 +25,8 @@ final class WorkStore: ObservableObject {
     static let deployRunsBudget = 4
     /// Deploys are watched in at most this many chosen repos (one GraphQL alias each).
     static let deployReposLimit = 25
+    /// A running run's current step changes slowly next to the cost of asking: its jobs are fetched at most this often.
+    nonisolated static let runningJobsInterval: TimeInterval = 60
 
     @Published private(set) var availability: WorkAvailability = .checking
     @Published private(set) var pullRequests = PullRequestLists()
@@ -36,6 +38,10 @@ final class WorkStore: ObservableObject {
     @Published private(set) var partialWarning: String?
     /// gh is installed here but didn't answer in time (a Keychain prompt, say). Availability stays `.checking`.
     @Published private(set) var ghTimedOutPath: String?
+    /// GitHub said to back off until then: polling waits, and the footer says so.
+    @Published private(set) var rateLimitedUntil: Date?
+    /// Chosen repos whose runs came back 404 (deleted, renamed, or no longer visible), lowercased, for the picker.
+    @Published private(set) var unavailableRepos: Set<String> = []
     /// Every watched workflow run (your PRs' head commits and chosen repos' default branches), with jobs
     /// and typical durations attached where known. nil until CI has loaded once.
     @Published private(set) var ciRuns: [CIRun]?
@@ -95,19 +101,27 @@ final class WorkStore: ObservableObject {
     /// Bumped whenever the account's data is cleared, so a refresh started for the old account can't store its results.
     private var accountGeneration = 0
     private var subscriptions: Set<AnyCancellable> = []
-    private let restCache = RESTCache()
+    /// Both are the account's own: replaced (not emptied) on an account change, so a refresh still running for the
+    /// old account writes into ones nobody reads any more.
+    private var restCache = RESTCache()
+    private var rateLimits = RateLimits()
     /// Typical durations by workflow, refreshed about hourly (nil value: no successful runs yet).
     private var typicals: [WorkflowKey: (value: TimeInterval?, fetchedAt: Date)] = [:]
     /// Jobs of finished runs never change, so they're fetched once. Keyed by run id and attempt.
     private var finishedJobs: [String: CIJobSummary] = [:]
-    /// The last jobs seen for running runs, kept while the jobs budget skips them.
-    private var runningJobs: [Int: CIJobSummary] = [:]
-    /// Runs by where they were found, so a target that fails once keeps its previous runs.
+    /// The last jobs seen for running runs (CI's, and deploys' own), kept between fetches and while the budget skips them.
+    private var runningJobs: [Int: RunningJobs] = [:]
+    private var deployRunJobs: [Int: RunningJobs] = [:]
+    /// Runs by where they were found, so a target that fails once (or waits for its turn) keeps its previous runs.
     private var runsByTarget: [String: [CIRun]] = [:]
+    /// Where the next poll's turn of chosen repos starts, when there are more than `ChosenRepos.perPoll`.
+    private var ciRotation = 0
     private var chosenEdited = false
     /// The last deployments seen per repo, kept when a repo errors.
     private var deploymentsByRepo: [String: WorkClient.RepoDeployments] = [:]
     private var approvalsByRepo: [String: [PendingApproval]] = [:]
+    /// Repos whose approvals have never loaded (see `DeployRepo.approvalsIncomplete`).
+    private var approvalsIncomplete: Set<String> = []
     /// How far each deployed commit is behind its branch head; nil value: the comparison can't be made (a commit
     /// that's gone). Only recomputed when either commit changes.
     private var drifts: [DriftKey: Int?] = [:]
@@ -183,7 +197,7 @@ final class WorkStore: ObservableObject {
     /// What's keeping polling fast, for the footer's "every 20 s while CI runs".
     var runningDescription: String? {
         let now = Date.now
-        let ci = sections.yours.contains { !$0.liveChecks(now: now).isEmpty }
+        let ci = sections.yours.contains { !$0.checksIncomplete && !$0.liveChecks(now: now).isEmpty }
             || (ciRuns ?? []).contains { $0.keepsPollingFast(now: now) }
         let deploy = deployEnvironments.contains { $0.keepsPollingFast(now: now) }
         return switch (ci, deploy) {
@@ -252,9 +266,18 @@ final class WorkStore: ObservableObject {
         return text
     }
 
-    /// The regular pace, or sooner (backing off) while the network is down.
+    /// "GitHub rate limit, resuming at 14:32", while it lasts.
+    var rateLimitNote: String? {
+        guard let rateLimitedUntil, rateLimitedUntil > .now else { return nil }
+        return GitHubClient.ClientError.rateLimited(until: rateLimitedUntil).localizedDescription
+    }
+
+    /// The regular pace, sooner (backing off) while the network is down, and not before a rate limit ends.
     private var pollInterval: Duration {
+        if let rateLimitedUntil, rateLimitedUntil > .now { return .seconds(rateLimitedUntil.timeIntervalSinceNow + 1) }
         if offlineAttempts > 0 { return GitHubClient.offlineRetryDelay(attempt: offlineAttempts - 1) }
+        // After a failed refresh everything shown is kept data: once a minute is soon enough to try again.
+        if errorMessage != nil { return isAnythingRunning ? .seconds(60) : Self.slowInterval }
         return isAnythingRunning ? Self.fastInterval : Self.slowInterval
     }
 
@@ -318,7 +341,11 @@ final class WorkStore: ObservableObject {
     func refresh() async {
         guard !Self.isDemo, showInPanel, !isLoading else { return }
         isLoading = true
-        defer { isLoading = false }
+        defer {
+            isLoading = false
+            let resume = rateLimits.resumesAt()
+            if resume != rateLimitedUntil { rateLimitedUntil = resume }
+        }
 
         do {
             if cliStatus == nil || cliRecheckPending {
@@ -379,7 +406,7 @@ final class WorkStore: ObservableObject {
     /// Returns what errored along the way without failing the whole refresh.
     private func fetch(token: String) async throws -> [String] {
         let generation = accountGeneration
-        let client = WorkClient(token: token, cache: restCache)
+        let client = WorkClient(token: token, cache: restCache, rateLimits: rateLimits)
         let before = Dictionary(sections.yours.map { ($0.id, $0.ci) }, uniquingKeysWith: { a, _ in a })
         let result = try await client.fetchPullRequests(includeInvolved: filters.involves, previous: pullRequests)
         try ensureSameAccount(generation)
@@ -416,7 +443,8 @@ final class WorkStore: ObservableObject {
     /// Compares this poll with the last one and posts what changed. The first poll after launch, an account
     /// change or a return to ready only sets the baseline. Permission is asked for here, once Work has loaded.
     private func announceChanges(partial: Bool) {
-        let snapshot = WorkSnapshot.make(yours: sections.yours, lists: pullRequests, ciRuns: ciRuns, deployRepos: deployRepos)
+        let snapshot = WorkSnapshot.make(yours: sections.yours, lists: pullRequests, ciRuns: ciRuns, deployRepos: deployRepos,
+                                         takenAt: .now)
         let events = notificationTracker.update(snapshot, partial: partial, settings: notifications,
                                                 includeTeamRequests: filters.requestedFromTeams)
         guard notifications.anyOn else { return }
@@ -426,9 +454,10 @@ final class WorkStore: ObservableObject {
 
     // MARK: CI
 
-    /// Runs for your PRs' head commits and your chosen repos' default branches, then jobs for the ones shown
-    /// and typical durations, each within a per-refresh budget. Unchanged REST responses cost nothing (ETags).
-    /// Returns a warning when some (not all) targets failed.
+    /// Runs for your PRs' head commits and your chosen repos' default branches (at most `ChosenRepos.perPoll` of
+    /// them, taking turns), then jobs for the ones shown and typical durations, each within a per-refresh budget.
+    /// Unchanged REST responses cost nothing (ETags). Returns a warning when targets failed, even all of them:
+    /// the rest of the poll (deploys, notifications) still runs on the last runs seen.
     private func fetchCI(_ client: WorkClient, generation: Int) async throws -> [String] {
         let now = Date.now
         let calendar = Calendar.current
@@ -436,7 +465,9 @@ final class WorkStore: ObservableObject {
         let prTargets = sections.yours
             .filter { $0.headSHA != nil && ($0.ci == .running || $0.ci == .failed || calendar.isDateInToday($0.updatedAt)) }
             .prefix(Self.pullRequestRunsLimit)
-        let repoTargets = chosenRepos.compactMap { repo in branch(for: repo).map { (repo, $0) } }
+        let allRepoTargets = chosenRepos.compactMap { repo in branch(for: repo).map { (repo: repo, branch: $0) } }
+        let rotation = ChosenRepos.rotation(allRepoTargets, offset: ciRotation)
+        let repoByKey = Dictionary(rotation.turn.map { ("\($0.repo)#\($0.branch)", $0.repo) }, uniquingKeysWith: { a, _ in a })
 
         let results = await withTaskGroup(of: (String, Result<[CIRun], Error>).self) { group in
             for pr in prTargets {
@@ -446,7 +477,7 @@ final class WorkStore: ObservableObject {
                     return ("\(pr.repository)@\(sha)", result)
                 }
             }
-            for (repo, branch) in repoTargets {
+            for (repo, branch) in rotation.turn {
                 group.addTask {
                     let result = await captured { try await client.runs(repository: repo, branch: branch) }
                     return ("\(repo)#\(branch)", result)
@@ -459,50 +490,84 @@ final class WorkStore: ObservableObject {
 
         var byTarget: [String: [CIRun]] = [:]
         var failures: [Error] = []
+        var found = Set<String>(), notFound = Set<String>()
         for (key, result) in results {
             switch result {
-            case .success(let runs): byTarget[key] = runs
+            case .success(let runs):
+                byTarget[key] = runs
+                if let repo = repoByKey[key] { found.insert(repo.lowercased()) }
             case .failure(GitHubClient.ClientError.unauthorized): throw GitHubClient.ClientError.unauthorized
+            // Deleted, renamed or no longer visible: no runs to show, and the picker says so (it stays chosen).
+            case .failure(GitHubClient.ClientError.http(404)):
+                byTarget[key] = []
+                if let repo = repoByKey[key] { notFound.insert(repo.lowercased()) }
             case .failure(let error):
                 failures.append(error)
-                if let previous = runsByTarget[key] { byTarget[key] = previous }  // keep what we had
+                if let previous = runsByTarget[key] { byTarget[key] = previous.map(\.asStale) }  // keep what we had
             }
         }
-        // Nothing came back at all (offline, rate limited): keep showing the last runs and report it.
-        if !results.isEmpty, failures.count == results.count, let first = failures.first { throw first }
+        // Chosen repos waiting for their turn keep their last runs too.
+        for target in allRepoTargets {
+            let key = "\(target.repo)#\(target.branch)"
+            if repoByKey[key] == nil, let previous = runsByTarget[key] { byTarget[key] = previous.map(\.asStale) }
+        }
         try ensureSameAccount(generation)
         runsByTarget = byTarget
+        ciRotation = rotation.next
+        let chosen = Set(chosenRepos.map { $0.lowercased() })
+        let unavailable = unavailableRepos.subtracting(found).union(notFound).intersection(chosen)
+        if unavailable != unavailableRepos { unavailableRepos = unavailable }
 
-        // One entry per run; a run found through a PR keeps its PR number.
+        // One entry per run: fresh data over kept data, and a run found through a PR keeps its PR number.
         var runs: [Int: CIRun] = [:]
-        for run in byTarget.values.joined() where runs[run.id]?.pullRequest == nil {
-            runs[run.id] = run
+        for run in byTarget.values.joined() {
+            guard let existing = runs[run.id] else {
+                runs[run.id] = run
+                continue
+            }
+            var pick = existing.isStale && !run.isStale ? run : existing
+            pick.pullRequest = existing.pullRequest ?? run.pullRequest
+            runs[run.id] = pick
         }
         var list = Array(runs.values)
-        try await attachJobs(&list, client: client, now: now)
-        try await attachTypicals(&list, client: client, now: now)
+        try await attachJobs(&list, client: client, now: now, generation: generation)
+        try await attachTypicals(&list, client: client, now: now, generation: generation)
         try ensureSameAccount(generation)
         ciRuns = list
         guard let failure = failures.first else { return [] }
-        return ["Some CI runs couldn't be loaded: \(Self.message(for: failure))"]
+        let what = failures.count == results.count ? "CI runs" : "Some CI runs"
+        return ["\(what) couldn't be loaded: \(Self.message(for: failure))"]
     }
 
-    private func attachJobs(_ runs: inout [CIRun], client: WorkClient, now: Date) async throws {
+    /// The jobs last fetched for a running run, and when.
+    private struct RunningJobs {
+        let attempt: Int
+        let summary: CIJobSummary
+        let fetchedAt: Date
+
+        func isFresh(attempt: Int, now: Date) -> Bool {
+            self.attempt == attempt && now.timeIntervalSince(fetchedAt) < WorkStore.runningJobsInterval
+        }
+    }
+
+    private func attachJobs(_ runs: inout [CIRun], client: WorkClient, now: Date, generation: Int) async throws {
         func key(_ run: CIRun) -> String { "\(run.id)/\(run.attempt)" }
         let startOfDay = Calendar.current.startOfDay(for: now)
         for index in runs.indices {
             if let cached = finishedJobs[key(runs[index])] {
                 runs[index].jobs = cached
-            } else if runs[index].state == .running {
-                runs[index].jobs = runningJobs[runs[index].id]
+            } else if runs[index].state == .running, let cached = runningJobs[runs[index].id], cached.attempt == runs[index].attempt {
+                runs[index].jobs = cached.summary
             }
         }
         // Failures seen for the first time (and cancellations that might be one) before running runs,
-        // soonest-finishing first: their step changes the most.
+        // soonest-finishing first: their step changes the most. A running run's jobs are asked at most once a minute.
         let unseenFailures = runs.filter {
             $0.startedAt >= startOfDay && $0.jobs == nil && ($0.isFailure || $0.mightBeFailure)
         }
-        let running = runs.filter { $0.isLive(now: now) }
+        let running = runs
+            .filter { !$0.isStale && $0.isLive(now: now) }
+            .filter { run in !(runningJobs[run.id]?.isFresh(attempt: run.attempt, now: now) ?? false) }
             .sorted { CISummary.finishOrder($0, now: now) < CISummary.finishOrder($1, now: now) }
         let wanted = Array((unseenFailures + running).prefix(Self.jobsBudget))
 
@@ -514,6 +579,7 @@ final class WorkStore: ObservableObject {
             for await (id, result) in group { all[id] = result }
             return all
         }
+        try ensureSameAccount(generation)
         for index in runs.indices {
             guard let result = fetched[runs[index].id] else { continue }
             switch result {
@@ -521,7 +587,7 @@ final class WorkStore: ObservableObject {
                 let summary = CIJobSummary.make(jobs)
                 runs[index].jobs = summary
                 if case .completed = runs[index].state { finishedJobs[key(runs[index])] = summary }
-                else { runningJobs[runs[index].id] = summary }
+                else { runningJobs[runs[index].id] = RunningJobs(attempt: runs[index].attempt, summary: summary, fetchedAt: now) }
             case .failure(GitHubClient.ClientError.unauthorized): throw GitHubClient.ClientError.unauthorized
             case .failure: break  // the row shows without job details this time
             }
@@ -532,7 +598,7 @@ final class WorkStore: ObservableObject {
         runningJobs = runningJobs.filter { ids.contains($0.key) }
     }
 
-    private func attachTypicals(_ runs: inout [CIRun], client: WorkClient, now: Date) async throws {
+    private func attachTypicals(_ runs: inout [CIRun], client: WorkClient, now: Date, generation: Int) async throws {
         // Workflows with live runs first: their countdown needs the estimate.
         var seen = Set<WorkflowKey>()
         let ordered = (runs.filter { $0.isLive(now: now) } + runs.filter { !$0.isLive(now: now) })
@@ -548,6 +614,7 @@ final class WorkStore: ObservableObject {
             for await result in group { all.append(result) }
             return all
         }
+        try ensureSameAccount(generation)
         for (workflow, result) in fetched {
             switch result {
             case .success(let value): typicals[workflow] = (value, now)
@@ -569,18 +636,32 @@ final class WorkStore: ObservableObject {
         return Array(chosenRepos.filter { known[$0.lowercased()] ?? true }.prefix(Self.deployReposLimit))
     }
 
-    /// One GraphQL request for every repo's deployments, then (each within a budget, and cached) pending approvals,
-    /// drift against the default branch, and the runs behind in-progress deploys. Unchanged REST responses cost
-    /// nothing (ETags). A repo that errors keeps its previous data; returns a warning when something did.
+    /// Every repo's latest deployment per environment (at most two GraphQL requests), then (each within a budget,
+    /// and cached) pending approvals, drift against the default branch, and the runs behind in-progress deploys.
+    /// Unchanged REST responses cost nothing (ETags). A repo that errors keeps its previous data, marked stale;
+    /// returns a warning when something did.
     private func fetchDeploys(_ client: WorkClient, generation: Int) async throws -> [String] {
         let now = Date.now
         let targets = deployTargets()
         var warnings: [String] = []
 
         var byRepo: [String: WorkClient.RepoDeployments] = [:]
+        var staleRepos = Set<String>()
         do {
             let result = try await client.deployments(targets)
-            for repo in targets { byRepo[repo] = result.repos[repo] ?? deploymentsByRepo[repo] }
+            for repo in targets {
+                if var fresh = result.repos[repo] {
+                    // Environments whose latest deploy didn't load this time keep the last one seen.
+                    if fresh.environmentsIncomplete, let previous = deploymentsByRepo[repo] {
+                        let loaded = Set(fresh.deployments.map(\.environment))
+                        fresh.deployments += previous.deployments.filter { !loaded.contains($0.environment) }
+                    }
+                    byRepo[repo] = fresh
+                } else if let previous = deploymentsByRepo[repo] {
+                    byRepo[repo] = previous
+                    staleRepos.insert(repo)
+                }
+            }
             if let error = result.errors.first { warnings.append("Some deploys couldn't be loaded: \(error)") }
         } catch GitHubClient.ClientError.unauthorized {
             throw GitHubClient.ClientError.unauthorized
@@ -591,6 +672,7 @@ final class WorkStore: ObservableObject {
                 return []
             }
             for repo in targets { byRepo[repo] = deploymentsByRepo[repo] }
+            staleRepos = Set(targets)
             warnings.append("Deploys couldn't be loaded: \(Self.message(for: error))")
         }
         try ensureSameAccount(generation)
@@ -599,16 +681,17 @@ final class WorkStore: ObservableObject {
         let withDeploys = targets.filter { !(byRepo[$0]?.deployments.isEmpty ?? true) }
         var environments = Dictionary(uniqueKeysWithValues: withDeploys.map { repo in
             (repo, Deployment.latestPerEnvironment(byRepo[repo]?.deployments ?? []).map {
-                DeployEnvironment(repository: repo, name: $0.environment, deployment: $0)
+                DeployEnvironment(repository: repo, name: $0.environment, deployment: $0, isStale: staleRepos.contains(repo))
             })
         })
 
         let approvals = try await fetchApprovals(client, repos: withDeploys)
         if let failure = approvals.failure { warnings.append("Some deploy approvals couldn't be loaded: \(Self.message(for: failure))") }
-        try await attachDrift(&environments, client: client, heads: byRepo)
-        try await attachDeployRuns(&environments, client: client, now: now)
+        try await attachDrift(&environments, client: client, heads: byRepo, generation: generation)
+        try await attachDeployRuns(&environments, client: client, now: now, generation: generation)
         try ensureSameAccount(generation)
         approvalsByRepo = approvals.byRepo
+        approvalsIncomplete = approvals.incomplete
 
         deployRepos = withDeploys.map { repo in
             var list = environments[repo] ?? []
@@ -622,14 +705,16 @@ final class WorkStore: ObservableObject {
                 }
             }
             return DeployRepo(repository: repo, defaultBranch: byRepo[repo]?.defaultBranch, headSHA: byRepo[repo]?.headSHA,
-                              environments: list)
+                              environments: list, approvalsIncomplete: approvals.incomplete.contains(repo))
         }
         deployError = nil
         return warnings
     }
 
-    /// Waiting runs and their pending deployments, per repo. A repo that fails keeps its previous approvals.
-    private func fetchApprovals(_ client: WorkClient, repos: [String]) async throws -> (byRepo: [String: [PendingApproval]], failure: Error?) {
+    /// Waiting runs and their pending deployments, per repo. A repo that fails keeps its previous approvals;
+    /// one that never loaded is incomplete, so what shows up once it does isn't announced as new.
+    private func fetchApprovals(_ client: WorkClient, repos: [String]) async throws
+        -> (byRepo: [String: [PendingApproval]], incomplete: Set<String>, failure: Error?) {
         let results = await withTaskGroup(of: (String, Result<[PendingApproval], Error>).self) { group in
             for repo in repos {
                 group.addTask { (repo, await captured { try await client.pendingApprovals(repository: repo) }) }
@@ -639,6 +724,7 @@ final class WorkStore: ObservableObject {
             return all
         }
         var byRepo: [String: [PendingApproval]] = [:]
+        var incomplete = Set<String>()
         var failure: Error?
         for (repo, result) in results {
             switch result {
@@ -649,15 +735,16 @@ final class WorkStore: ObservableObject {
             case .failure(let error):
                 failure = failure ?? error
                 byRepo[repo] = approvalsByRepo[repo] ?? []
+                if approvalsByRepo[repo] == nil || approvalsIncomplete.contains(repo) { incomplete.insert(repo) }
             }
         }
-        return (byRepo, failure)
+        return (byRepo, incomplete, failure)
     }
 
     /// How far each deployed commit is behind its default branch. Cached by (deployed commit, branch head), so it's
     /// only asked again when either moves; a deploy of the head itself needs no request.
     private func attachDrift(_ environments: inout [String: [DeployEnvironment]], client: WorkClient,
-                             heads: [String: WorkClient.RepoDeployments]) async throws {
+                             heads: [String: WorkClient.RepoDeployments], generation: Int) async throws {
         var wanted: [DriftKey] = []
         for (repo, list) in environments {
             guard let head = heads[repo]?.headSHA else { continue }
@@ -675,6 +762,7 @@ final class WorkStore: ObservableObject {
             for await result in group { all.append(result) }
             return all
         }
+        try ensureSameAccount(generation)
         for (key, result) in fetched {
             switch result {
             case .success(let ahead): drifts[key] = .some(ahead)
@@ -704,14 +792,16 @@ final class WorkStore: ObservableObject {
 
     /// The run behind each in-progress deploy (for its estimate and current step), and each deploy's workflow file.
     /// Runs already loaded for CI are reused; the rest are fetched, in-progress ones first, within a budget.
-    private func attachDeployRuns(_ environments: inout [String: [DeployEnvironment]], client: WorkClient, now: Date) async throws {
+    /// Their jobs are asked at most once a minute, as for CI.
+    private func attachDeployRuns(_ environments: inout [String: [DeployEnvironment]], client: WorkClient, now: Date,
+                                  generation: Int) async throws {
         let ciByID = Dictionary((ciRuns ?? []).map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var live: [(repo: String, id: Int)] = []
         var unnamed: [(repo: String, id: Int)] = []
         for (repo, list) in environments {
             for environment in list {
                 guard let id = environment.deployment?.runID else { continue }
-                if environment.deployment?.state == .inProgress, ciByID[id] == nil {
+                if environment.deployment?.state == .inProgress, !environment.isStale, ciByID[id] == nil {
                     live.append((repo, id))
                 } else if workflowFiles[id] == nil, ciByID[id]?.workflowPath == nil, !missingRuns.contains(id) {
                     unnamed.append((repo, id))
@@ -720,28 +810,37 @@ final class WorkStore: ObservableObject {
         }
         let wanted = Array((live + unnamed).prefix(Self.deployRunsBudget))
         let liveIDs = Set(live.map(\.id))
+        let freshJobs = deployRunJobs.filter { now.timeIntervalSince($0.value.fetchedAt) < Self.runningJobsInterval }
+            .mapValues(\.attempt)
 
-        let fetched = await withTaskGroup(of: (Int, Result<CIRun?, Error>).self) { group in
+        let fetched = await withTaskGroup(of: (Int, Result<(run: CIRun, jobsFetched: Bool)?, Error>).self) { group in
             for (repo, id) in wanted {
                 group.addTask {
-                    let result = await captured { () async throws -> CIRun? in
+                    let result = await captured { () async throws -> (run: CIRun, jobsFetched: Bool)? in
                         guard var run = try await client.run(repository: repo, id: id) else { return nil }
-                        if liveIDs.contains(id), run.state == .running {
-                            run.jobs = CIJobSummary.make(try await client.jobs(repository: repo, runID: id))
-                        }
-                        return run
+                        guard liveIDs.contains(id), run.state == .running, freshJobs[id] != run.attempt else { return (run, false) }
+                        run.jobs = CIJobSummary.make(try await client.jobs(repository: repo, runID: id))
+                        return (run, true)
                     }
                     return (id, result)
                 }
             }
-            var all: [Int: Result<CIRun?, Error>] = [:]
+            var all: [Int: Result<(run: CIRun, jobsFetched: Bool)?, Error>] = [:]
             for await (id, result) in group { all[id] = result }
             return all
         }
+        try ensureSameAccount(generation)
         var runs = ciByID
         for (id, result) in fetched {
             switch result {
-            case .success(let run): if let run { runs[id] = run }
+            case .success(let fetched):
+                guard var run = fetched?.run else { continue }
+                if fetched?.jobsFetched == true, let jobs = run.jobs {
+                    deployRunJobs[id] = RunningJobs(attempt: run.attempt, summary: jobs, fetchedAt: now)
+                } else if run.state == .running, let cached = deployRunJobs[id], cached.attempt == run.attempt {
+                    run.jobs = cached.summary
+                }
+                runs[id] = run
             case .failure(GitHubClient.ClientError.unauthorized): throw GitHubClient.ClientError.unauthorized
             case .failure(GitHubClient.ClientError.http(404)): missingRuns.insert(id)
             case .failure: break  // the row shows without its estimate this time
@@ -759,6 +858,7 @@ final class WorkStore: ObservableObject {
             for await result in group { all.append(result) }
             return all
         }
+        try ensureSameAccount(generation)
         for (workflow, result) in typicalResults {
             switch result {
             case .success(let value): typicals[workflow] = (value, now)
@@ -782,6 +882,7 @@ final class WorkStore: ObservableObject {
         }
         workflowFiles = workflowFiles.filter { referenced.contains($0.key) }
         missingRuns.formIntersection(referenced)
+        deployRunJobs = deployRunJobs.filter { referenced.contains($0.key) }
     }
 
     // MARK: Chosen repos
@@ -832,7 +933,8 @@ final class WorkStore: ObservableObject {
         guard !Self.isDemo, !isLoadingRepos, case .signedIn(let account) = cliStatus, availability.isReady else { return }
         if let repoList, Date.now.timeIntervalSince(repoList.fetchedAt) < maxAge { return }
         let generation = accountGeneration
-        Task { try? await loadRepos(WorkClient(token: account.token, cache: restCache), generation: generation) }
+        let client = WorkClient(token: account.token, cache: restCache, rateLimits: rateLimits)
+        Task { try? await loadRepos(client, generation: generation) }
     }
 
     /// A failure keeps the previous list; only a rejected token is passed on.
@@ -885,17 +987,23 @@ final class WorkStore: ObservableObject {
         repoList = nil
         repoError = nil
         runsByTarget = [:]
+        ciRotation = 0
+        unavailableRepos = []
         finishedJobs = [:]
         runningJobs = [:]
+        deployRunJobs = [:]
         typicals = [:]
         deployRepos = nil
         deployError = nil
         deploymentsByRepo = [:]
         approvalsByRepo = [:]
+        approvalsIncomplete = []
         drifts = [:]
         workflowFiles = [:]
         missingRuns = []
-        restCache.removeAll()
+        restCache = RESTCache()
+        rateLimits = RateLimits()
+        rateLimitedUntil = nil
         notificationTracker.reset()
         updateChosen()
     }

@@ -132,7 +132,7 @@ private struct DeployRow: View {
     var body: some View {
         HStack(spacing: 10) {
             Button {
-                NSWorkspace.shared.open(environment.url)
+                WebLink.open(environment.url)
             } label: {
                 HStack(spacing: 10) {
                     Text(environment.name)
@@ -163,7 +163,7 @@ private struct DeployRow: View {
 
             if phase == .waitingForYou {
                 Button {
-                    NSWorkspace.shared.open(environment.url)
+                    WebLink.open(environment.url)
                 } label: {
                     HStack(spacing: 4) {
                         Text("Review on GitHub")

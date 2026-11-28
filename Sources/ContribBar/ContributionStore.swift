@@ -30,6 +30,10 @@ final class ContributionStore: ObservableObject {
 
     init() {
         username = UserDefaults.standard.string(forKey: Self.usernameKey)
+        if WorkStore.isDemo {
+            loadDemo()
+            return
+        }
         loop = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.refresh()
@@ -56,7 +60,7 @@ final class ContributionStore: ObservableObject {
     /// Source order: a token (Keychain, then `gh`) uses the official API — for `username` if set,
     /// otherwise the token's own account. With no token, a username falls back to the public profile graph.
     func refresh() async {
-        guard !isLoading else { return }
+        guard !WorkStore.isDemo, !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
 
@@ -134,12 +138,54 @@ final class ContributionStore: ObservableObject {
     }
 
     func saveToken(_ token: String) async throws {
+        guard !WorkStore.isDemo else { return }  // the Keychain item is the real app's
         try TokenStore.save(token)
         await refresh()
     }
 
     func clearToken() async {
+        guard !WorkStore.isDemo else { return }
         TokenStore.clear()
         await refresh()
+    }
+
+    /// Demo mode (`CONTRIBBAR_DEMO`) never reads a token, runs gh or touches the network: sample contributions for
+    /// the Work demo's account, or someone else's (a typed username) for the account-mismatch demo.
+    private func loadDemo() {
+        let mismatch = WorkStore.demo == "mismatch"
+        if mismatch { username = "torvalds" }
+        tokenSource = .ghCLI
+        dataSource = .api(.ghCLI)
+        snapshot = DemoData.contributions(login: mismatch ? "torvalds" : "mona", now: .now)
+    }
+}
+
+extension DemoData {
+    /// A year of made-up but plausible activity: busier on weekdays, the same every launch.
+    static func contributions(login: String, now: Date) -> ContributionSnapshot {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: now)
+        var seed: UInt64 = 0x2545_F491_4F6C_DD1D
+        func next() -> Int {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            return Int(seed >> 33)
+        }
+        var days: [ContributionDay] = []
+        for offset in stride(from: 364, through: 0, by: -1) {
+            guard let date = calendar.date(byAdding: .day, value: -offset, to: today) else { continue }
+            let weekend = calendar.isDateInWeekend(date)
+            let roll = next() % 100
+            let count = roll < (weekend ? 70 : 20) ? 0 : 1 + next() % (weekend ? 4 : 14)
+            let level: ContributionLevel = switch count {
+            case 0: .none
+            case 1...3: .first
+            case 4...6: .second
+            case 7...9: .third
+            default: .fourth
+            }
+            days.append(ContributionDay(date: DayFormat.string(date), contributionCount: count, contributionLevel: level))
+        }
+        return ContributionSnapshot(login: login, totalContributions: days.reduce(0) { $0 + $1.contributionCount },
+                                    weeks: [ContributionWeek(contributionDays: days)], fetchedAt: now)
     }
 }

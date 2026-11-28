@@ -58,7 +58,8 @@ struct RepoPickerView: View {
                     if !chosen.isEmpty {
                         header("Chosen")
                         ForEach(chosen, id: \.self) { name in
-                            RepoRow(name: name, repo: byName[name.lowercased()], chosen: true) { work.setChosen(name, $0) }
+                            RepoRow(name: name, repo: byName[name.lowercased()], chosen: true,
+                                    notFound: work.unavailableRepos.contains(name.lowercased())) { work.setChosen(name, $0) }
                         }
                     }
                     if !others.isEmpty {
@@ -99,16 +100,24 @@ struct RepoPickerView: View {
     }
 }
 
-/// Footer while choosing repos: where the suggestion comes from, and Done.
+/// Footer while choosing repos: where the suggestion comes from (or that many chosen repos take turns), and Done.
 struct RepoPickerFooter: View {
+    @EnvironmentObject private var work: WorkStore
     let done: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
-            Text("Suggested: repos you pushed to in the last 30 days")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            Group {
+                if work.chosenRepos.count > ChosenRepos.perPoll {
+                    Label("Checked in rotation; updates may lag", systemImage: "arrow.triangle.2.circlepath")
+                        .help("CI is checked in up to \(ChosenRepos.perPoll) chosen repos per refresh, taking turns, to stay well within GitHub's rate limit.")
+                } else {
+                    Text("Suggested: repos you pushed to in the last 30 days")
+                }
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
             Spacer()
             Button("Done", action: done)
                 .buttonStyle(.glassProminent)
@@ -122,6 +131,8 @@ private struct RepoRow: View {
     /// nil for a chosen repo that's no longer in your list (renamed, archived, access removed).
     let repo: RepoInfo?
     let chosen: Bool
+    /// Its runs came back 404: renamed, deleted, or no longer visible to you.
+    var notFound = false
     let set: (Bool) -> Void
     @State private var hovering = false
 
@@ -135,6 +146,10 @@ private struct RepoRow: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if notFound {
+                    Tag(text: "Not found", plain: true)
+                        .help("GitHub can't find this repo's runs: it may have been renamed or deleted, or you lost access.")
+                }
                 if let repo {
                     if repo.hasWorkflows { Tag(text: "Actions") }
                     if repo.hasDeployments { Tag(text: "Deploys") }

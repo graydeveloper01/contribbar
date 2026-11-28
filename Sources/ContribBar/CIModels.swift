@@ -32,6 +32,9 @@ struct CIRun: Identifiable, Hashable, Sendable {
     var typical: TimeInterval?
     /// `.github/workflows/release.yml`, for the Deploys tab's "via release.yml".
     var workflowPath: String? = nil
+    /// Kept from an earlier poll (its fetch failed, or its repo wasn't checked this time): still shown,
+    /// but it doesn't keep polling fast or count toward the menu bar's countdown.
+    var isStale = false
 
     var workflow: WorkflowKey { WorkflowKey(repository: repository, workflowID: workflowID) }
     var isActive: Bool { state == .queued || state == .waiting || state == .running }
@@ -45,7 +48,7 @@ struct CIRun: Identifiable, Hashable, Sendable {
     /// Live, or queued in the last half hour (it should start any moment). Queued for longer (an offline
     /// self-hosted runner) or waiting for an environment approval doesn't make polling faster.
     func keepsPollingFast(now: Date) -> Bool {
-        isLive(now: now) || (state == .queued && now.timeIntervalSince(createdAt) < 30 * 60)
+        !isStale && (isLive(now: now) || (state == .queued && now.timeIntervalSince(createdAt) < 30 * 60))
     }
 
     /// API `status`/`conclusion` → state. `requested` and `pending` haven't reached a runner yet.
@@ -305,6 +308,16 @@ extension ChosenRepos {
     static let branchesKey = "chosenRepoBranches"
     /// Keeps the default from watching dozens of repos (each one is a request per refresh).
     static let defaultLimit = 10
+    /// At most this many chosen repos have their runs checked per poll; more take turns.
+    static let perPoll = 10
+
+    /// This poll's turn: `limit` repos from `offset` on, wrapping around, and where the next turn starts.
+    static func rotation<T>(_ items: [T], offset: Int, limit: Int = perPoll) -> (turn: [T], next: Int) {
+        guard items.count > limit, limit > 0 else { return (items, 0) }
+        let start = offset % items.count
+        let turn = (0..<limit).map { items[(start + $0) % items.count] }
+        return (turn, (start + limit) % items.count)
+    }
 
     /// Until you pick: repos pushed to in the last 30 days that have workflows, most recent first.
     static func defaultChoice(_ repos: [RepoInfo], now: Date) -> [String] {
@@ -350,5 +363,14 @@ enum CompactAge {
         case ..<(365 * day): return "\(Int(seconds / (30 * day)))mo ago"
         default: return "\(Int(seconds / (365 * day)))y ago"
         }
+    }
+}
+
+extension CIRun {
+    /// The same run, kept from an earlier poll.
+    var asStale: CIRun {
+        var run = self
+        run.isStale = true
+        return run
     }
 }

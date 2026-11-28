@@ -12,6 +12,8 @@ struct GitHubClient {
         case api(String)
         case noData
         case userNotFound(String)
+        /// GitHub's rate limit (or a secondary limit): nothing should be asked until then.
+        case rateLimited(until: Date)
 
         var errorDescription: String? {
             switch self {
@@ -20,6 +22,7 @@ struct GitHubClient {
             case .api(let message): message
             case .noData: "GitHub returned no contribution data."
             case .userNotFound(let login): "GitHub user “\(login)” not found."
+            case .rateLimited(let until): "GitHub rate limit, resuming at \(until.formatted(date: .omitted, time: .shortened))"
             }
         }
     }

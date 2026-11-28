@@ -135,7 +135,7 @@ extension Notifier: UNUserNotificationCenterDelegate {
             ? (response.notification.request.content.userInfo["url"] as? String).flatMap(URL.init(string:))
             : nil
         if let link {
-            DispatchQueue.main.async { NSWorkspace.shared.open(link) }
+            DispatchQueue.main.async { WebLink.open(link) }
         }
         completionHandler()
     }
