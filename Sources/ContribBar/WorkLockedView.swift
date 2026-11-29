@@ -10,8 +10,7 @@ struct WorkLockedView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                Image(systemName: "arrow.triangle.pull")
-                    .font(.system(size: 17, weight: .medium))
+                PullRequestIcon(size: 18)
                     .foregroundStyle(Color.accentColor)
                     .frame(width: 38, height: 38)
                     .background(Color.accentColor.opacity(0.12), in: .circle)
