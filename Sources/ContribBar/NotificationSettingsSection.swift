@@ -54,7 +54,8 @@ struct NotificationSettingsSection: View {
     @ViewBuilder private var status: some View {
         switch notifier.status {
         case .unavailable:
-            Text("Notifications need the built app (build.sh)")
+            // Demo mode is unavailable even in the built app, where this advice would be wrong.
+            if !WorkStore.isDemo { Text("Notifications need the built app (build.sh)") }
         case .denied:
             HStack(spacing: 6) {
                 Text("Notifications are off for ContribBar in System Settings")
