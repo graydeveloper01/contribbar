@@ -155,10 +155,17 @@ private struct RepoRow: View {
                     if repo.hasDeployments { Tag(text: "Deploys") }
                     if !repo.hasWorkflows && !repo.hasDeployments { Tag(text: "No workflows", plain: true) }
                 }
-                Text(repo?.pushedAt.map { "pushed \(CompactAge.string(from: $0))" } ?? "")
+                // Sized by the widest age the app can show, so every age fits on one line and the tags line up.
+                Text(verbatim: "pushed \(CompactAge.widest)")
+                    .hidden()
+                    .overlay(alignment: .trailing) {
+                        Text(repo?.pushedAt.map { "pushed \(CompactAge.string(from: $0))" } ?? "")
+                            .foregroundStyle(.secondary)
+                    }
                     .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 86, alignment: .trailing)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
             }
         }
         .toggleStyle(.checkbox)

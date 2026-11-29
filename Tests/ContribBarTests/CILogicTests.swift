@@ -213,6 +213,7 @@ private func job(_ name: String, _ status: String, _ conclusion: String? = nil, 
         #expect(CompactAge.string(from: now.addingTimeInterval(-2 * 3600), now: now) == "2h ago")
         #expect(CompactAge.string(from: now.addingTimeInterval(-5 * 86_400), now: now) == "5d ago")
         #expect(CompactAge.string(from: now.addingTimeInterval(-14 * 86_400), now: now) == "2w ago")
+        #expect(CompactAge.string(from: now.addingTimeInterval(-364 * 86_400), now: now) == CompactAge.widest)
     }
 }
 
