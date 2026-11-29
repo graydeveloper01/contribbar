@@ -351,6 +351,9 @@ extension ChosenRepos {
 
 /// "12m ago", "5h ago", "3d ago", "2w ago", "4mo ago", "2y ago": compact, for the repo picker.
 enum CompactAge {
+    /// The widest output with digits set monospaced: months run up to 12, years stay at two digits.
+    static let widest = "12mo ago"
+
     static func string(from date: Date, now: Date = .now) -> String {
         let seconds = max(0, now.timeIntervalSince(date))
         let day = 86_400.0
