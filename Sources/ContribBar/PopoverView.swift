@@ -72,8 +72,9 @@ struct PopoverView: View {
     static let width: CGFloat = 640
     static let padding: CGFloat = 18
     static var contentWidth: CGFloat { width - padding * 2 }
-    /// Tab picker + tallest tab (the charts, ~230pt) — also fits Settings (~287pt).
-    static let bodyHeight: CGFloat = 290
+    /// Tab picker + tallest tab (the charts, ~230pt), with room to spare so Settings, scrolled to the top,
+    /// shows the whole "Notify me when" box (it ends ~299pt down) and ~8pt below it.
+    static let bodyHeight: CGFloat = 307
 
     @EnvironmentObject private var store: ContributionStore
     @EnvironmentObject private var work: WorkStore
