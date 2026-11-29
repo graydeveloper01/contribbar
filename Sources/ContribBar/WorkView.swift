@@ -52,9 +52,7 @@ struct ModeSwitch: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            segment(.contributions, label: "Contributions") {
-                Image(systemName: "square.grid.2x2.fill").font(.system(size: 13, weight: .medium))
-            }
+            segment(.contributions, label: "Contributions") { ContributionsIcon(size: 14) }
             segment(.work, label: "Pull requests and CI") { PullRequestIcon(size: 14) }
         }
         .padding(2)
