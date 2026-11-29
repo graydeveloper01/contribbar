@@ -68,7 +68,8 @@ enum WorkMenuBarIcon {
                 let w = width(piece)
                 switch piece {
                 case .prIcon:
-                    drawPullRequestIcon(in: NSRect(x: x, y: midY - 6.5, width: 13, height: 13))
+                    // A touch heavier than the panel's 1.5, to hold up at menu bar size.
+                    PullRequestGlyph.draw(in: NSRect(x: x, y: midY - 6.5, width: 13, height: 13), color: .labelColor, lineWidth: 1.6)
                 case .dots(let dots):
                     for (index, item) in dots.enumerated() {
                         let rect = NSRect(x: x + CGFloat(index) * (dot + dotGap), y: midY - dot / 2, width: dot, height: dot)
@@ -191,32 +192,6 @@ enum WorkMenuBarIcon {
         path.move(to: point(6, 10.5)); path.line(to: point(6, 2.5))
         path.move(to: point(2.8, 5.6)); path.line(to: point(6, 2.4)); path.line(to: point(9.2, 5.6))
         path.lineWidth = 1.5 * scale
-        path.lineCapStyle = .round
-        path.lineJoinStyle = .round
-        NSColor.labelColor.setStroke()
-        path.stroke()
-    }
-
-    /// The pull request glyph from the mockups (a 16-unit drawing, scaled into `rect`).
-    private static func drawPullRequestIcon(in rect: NSRect) {
-        let scale = rect.width / 16
-        func point(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: rect.minX + x * scale, y: rect.maxY - y * scale) }
-        func circle(_ x: CGFloat, _ y: CGFloat) -> NSBezierPath {
-            let r = 1.7 * scale
-            let c = point(x, y)
-            return NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r, width: 2 * r, height: 2 * r))
-        }
-        let path = NSBezierPath()
-        path.append(circle(4, 3.5))
-        path.append(circle(4, 12.5))
-        path.append(circle(12, 12.5))
-        path.move(to: point(4, 5.2)); path.line(to: point(4, 10.8))
-        // Right branch: up from the bottom-right circle, round the corner, left to the arrow.
-        path.move(to: point(12, 10.8)); path.line(to: point(12, 6.5))
-        path.appendArc(from: point(12, 4.5), to: point(10, 4.5), radius: 2 * scale)
-        path.line(to: point(7.2, 4.5))
-        path.move(to: point(8.8, 2.8)); path.line(to: point(7.2, 4.5)); path.line(to: point(8.8, 6.2))
-        path.lineWidth = 1.6 * scale
         path.lineCapStyle = .round
         path.lineJoinStyle = .round
         NSColor.labelColor.setStroke()

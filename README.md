@@ -179,6 +179,7 @@ Sources/ContribBar/
 ├── DeployModels.swift        Deployments, environments, drift, approvals
 ├── WorkMenuBarState.swift    What the menu bar shows in Work mode
 ├── WorkMenuBarIcon.swift     Drawing it
+├── PullRequestGlyph.swift    The pull request icon (header switch, menu bar)
 ├── NotificationEvents.swift  Which changes become notifications
 ├── Notifier.swift            Posting them, and macOS permission
 ├── WebLink.swift             Opens only http(s) links from GitHub data

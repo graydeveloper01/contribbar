@@ -52,21 +52,22 @@ struct ModeSwitch: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            segment(.contributions, symbol: "square.grid.2x2.fill", label: "Contributions")
-            segment(.work, symbol: "arrow.triangle.pull", label: "Pull requests and CI")
+            segment(.contributions, label: "Contributions") {
+                Image(systemName: "square.grid.2x2.fill").font(.system(size: 13, weight: .medium))
+            }
+            segment(.work, label: "Pull requests and CI") { PullRequestIcon(size: 14) }
         }
         .padding(2)
         .glassEffect(.regular, in: .capsule)
     }
 
-    private func segment(_ value: PanelMode, symbol: String, label: String) -> some View {
+    private func segment(_ value: PanelMode, label: String, @ViewBuilder icon: () -> some View) -> some View {
         let disabled = value == .work && workDisabledReason != nil
         let selected = mode == value && !disabled
         return Button {
             if !disabled { mode = value }
         } label: {
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: .medium))
+            icon()
                 .foregroundStyle(disabled ? AnyShapeStyle(.tertiary) : selected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
                 .frame(width: 30, height: 24)
                 .background {
