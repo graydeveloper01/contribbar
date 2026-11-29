@@ -110,6 +110,11 @@ struct WorkClient {
              previous.involved ?? []].joined().map { ($0.id, $0) },
             uniquingKeysWith: { a, _ in a }
         )
+        // Only the request searches carry a request time: the same PR kept from "authored" or "assigned" has none.
+        let requestedBefore = Dictionary(
+            (previous.directReviewRequests + previous.allReviewRequests).map { ($0.id, $0.reviewRequestedAt) },
+            uniquingKeysWith: { a, b in a ?? b }
+        )
 
         var dropped = 0
         func prs(_ alias: String, _ search: PRSearchData.Search?, else fallback: [PullRequest]) -> [PullRequest] {
@@ -123,15 +128,14 @@ struct WorkClient {
                 let checksErrored = node.commits == nil || fields.contains("commits")
                 // With nothing to fall back on, "no checks" is made up: it mustn't look like a change once they load.
                 if checksErrored { pr.checksIncomplete = before[pr.id]?.checksIncomplete ?? true }
-                if let old = before[pr.id] {
-                    if checksErrored {
-                        pr.checks = old.checks
-                        pr.checkCount = old.checkCount
-                        pr.rollupState = old.rollupState
-                    }
-                    if isRequests && (node.timelineItems == nil || !fields.isDisjoint(with: ["timelineItems", "reviewRequests"])) {
-                        pr.reviewRequestedAt = old.reviewRequestedAt
-                    }
+                if checksErrored, let old = before[pr.id] {
+                    pr.checks = old.checks
+                    pr.checkCount = old.checkCount
+                    pr.rollupState = old.rollupState
+                }
+                if isRequests && (node.timelineItems == nil || !fields.isDisjoint(with: ["timelineItems", "reviewRequests"])),
+                   let old = requestedBefore[pr.id] {
+                    pr.reviewRequestedAt = old
                 }
                 list.append(pr)
             }
@@ -177,7 +181,7 @@ struct WorkClient {
     }
 
     private func graphQLOnce<T: Decodable>(_ query: String, variables: [String: String]) async throws -> GraphQLResult<T> {
-        try rateLimits?.check()
+        try rateLimits?.check(RateLimits.graphQL)
         var request = URLRequest(url: URL(string: "https://api.github.com/graphql")!)
         request.httpMethod = "POST"
         request.setValue("bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -192,7 +196,7 @@ struct WorkClient {
         let http = response as? HTTPURLResponse
         let status = http?.statusCode ?? 0
         if status == 401 { throw ClientError.unauthorized }
-        try noteRateLimit(http, status: status, body: body)
+        try noteRateLimit(http, status: status, body: body, resource: RateLimits.graphQL)
         guard (200..<300).contains(status) else { throw ClientError.http(status) }
 
         return try Self.decodeGraphQL(body)
@@ -214,7 +218,8 @@ struct WorkClient {
     }
 
     private func restOnce(_ url: URL) async throws -> Data {
-        try rateLimits?.check()
+        let resource = RateLimits.resource(forREST: url)
+        try rateLimits?.check(resource)
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)  // we handle ETags ourselves
         request.setValue("bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -232,21 +237,24 @@ struct WorkClient {
             return cached.body
         }
         if status == 401 { throw ClientError.unauthorized }
-        try noteRateLimit(http, status: status, body: body)
+        try noteRateLimit(http, status: status, body: body, resource: resource)
         guard (200..<300).contains(status) else { throw ClientError.http(status) }
         cache?.record(notModified: false)
         if let etag = http?.value(forHTTPHeaderField: "ETag") { cache?.store(url: url, etag: etag, body: body) }
         return body
     }
 
-    /// Records a rate limit for every later request, and throws if this one was refused by it.
-    private func noteRateLimit(_ http: HTTPURLResponse?, status: Int, body: Data) throws {
+    /// Records a rate limit for every later request to the same resource, and throws if this one was refused by it.
+    /// GitHub names the resource whose limit it counted; a secondary limit or `Retry-After` may not, and then
+    /// it holds the API that hit it (`resource`).
+    private func noteRateLimit(_ http: HTTPURLResponse?, status: Int, body: Data, resource: String) throws {
         var headers: [String: String] = [:]
         for name in ["retry-after", "x-ratelimit-remaining", "x-ratelimit-reset"] {
             headers[name] = http?.value(forHTTPHeaderField: name)
         }
         guard let limit = Self.rateLimit(status: status, headers: headers, body: body, now: .now) else { return }
-        rateLimits?.record(limit.until)
+        let named = http?.value(forHTTPHeaderField: "x-ratelimit-resource").flatMap { $0.isEmpty ? nil : $0.lowercased() }
+        rateLimits?.record(limit.until, resource: named ?? resource)
         if limit.refused { throw ClientError.rateLimited(until: limit.until) }
     }
 
@@ -364,22 +372,37 @@ final class RESTCache: Sendable {
     }
 }
 
-/// When GitHub said requests may resume after a rate limit. Shared by every client of one account.
+/// When GitHub said requests may resume after a rate limit, per resource: GitHub counts REST ("core"), GraphQL
+/// ("graphql") and search separately, so running out of one doesn't stop the others. Shared by every client of one account.
 final class RateLimits: Sendable {
-    private let until = Mutex<Date?>(nil)
+    static let core = "core"
+    static let graphQL = "graphql"
+    static let search = "search"
+
+    private let until = Mutex<[String: Date]>([:])
+
+    /// The resource a REST GET counts against.
+    static func resource(forREST url: URL) -> String {
+        url.path.hasPrefix("/search/") ? search : core
+    }
 
     /// Still limited at `now`: when it ends.
-    func resumesAt(now: Date = .now) -> Date? {
-        until.withLock { $0.flatMap { $0 > now ? $0 : nil } }
+    func resumesAt(_ resource: String, now: Date = .now) -> Date? {
+        until.withLock { $0[resource].flatMap { $0 > now ? $0 : nil } }
     }
 
-    func record(_ date: Date) {
-        until.withLock { $0 = max($0 ?? date, date) }
+    /// Every resource still limited at `now`, and when each ends.
+    func limited(now: Date = .now) -> [String: Date] {
+        until.withLock { $0.filter { $0.value > now } }
     }
 
-    /// Fails without a request while limited.
-    func check(now: Date = .now) throws {
-        if let resume = resumesAt(now: now) { throw GitHubClient.ClientError.rateLimited(until: resume) }
+    func record(_ date: Date, resource: String) {
+        until.withLock { $0[resource] = max($0[resource] ?? date, date) }
+    }
+
+    /// Fails without a request while this resource is limited.
+    func check(_ resource: String, now: Date = .now) throws {
+        if let resume = resumesAt(resource, now: now) { throw GitHubClient.ClientError.rateLimited(until: resume) }
     }
 }
 

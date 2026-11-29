@@ -38,8 +38,9 @@ final class WorkStore: ObservableObject {
     @Published private(set) var partialWarning: String?
     /// gh is installed here but didn't answer in time (a Keychain prompt, say). Availability stays `.checking`.
     @Published private(set) var ghTimedOutPath: String?
-    /// GitHub said to back off until then: polling waits, and the footer says so.
-    @Published private(set) var rateLimitedUntil: Date?
+    /// GitHub said to back off until then, per resource ("core" for REST, "graphql"): the footer says so, and
+    /// polling waits out GraphQL's (every poll starts with it). Requests to a limited resource fail without being sent.
+    @Published private(set) var rateLimitedUntil: [String: Date] = [:]
     /// Chosen repos whose runs came back 404 (deleted, renamed, or no longer visible), lowercased, for the picker.
     @Published private(set) var unavailableRepos: Set<String> = []
     /// Every watched workflow run (your PRs' head commits and chosen repos' default branches), with jobs
@@ -91,6 +92,14 @@ final class WorkStore: ObservableObject {
     /// Set by a re-check, so a refresh already asking gh doesn't count as having answered it.
     private var cliRecheckPending = false
     private var contributionsLogin: String?
+    /// Bumped when Contributions' account changes from one login to another. A gh status read notes it when it
+    /// starts: if it moved before the read finished (`gh auth switch` meanwhile), the read may describe gh's
+    /// previous account, so it's asked again rather than called a mismatch.
+    private var loginGeneration = 0
+    private var statusReadInFlight = false
+    /// The repo-list load in progress (for one account generation), which every caller awaits instead of starting another.
+    private var repoLoad: (id: Int, generation: Int, task: Task<Void, Error>)?
+    private var repoLoadCount = 0
     private var loop: Task<Void, Never>?
     private var sleeper: Task<Void, Never>?
     private var kickPending = false
@@ -161,15 +170,25 @@ final class WorkStore: ObservableObject {
     /// Work still holds the old account's token, which keeps working. So when Contributions' account changes and
     /// it came from gh, ask gh again instead of calling it a mismatch.
     private func contributionsLoginChanged(_ login: String?) {
+        let previous = contributionsLogin
         contributionsLogin = login
-        if let login, let contributions, contributions.tokenSource == .ghCLI, contributions.username == nil,
-           case .signedIn(let account) = cliStatus, account.login.caseInsensitiveCompare(login) != .orderedSame {
-            GitHubCLI.dropCachedToken()
-            cliStatus = nil
-            cliRecheckPending = true
-            setAvailability(.checking)  // not a mismatch (which would switch the panel out of Work mode) while gh is asked
-            pollNow()
-            return
+        let switched = login.flatMap { login in previous.map { $0.caseInsensitiveCompare(login) != .orderedSame } } ?? false
+        if switched { loginGeneration += 1 }
+        if let login, let contributions, contributions.tokenSource == .ghCLI, contributions.username == nil {
+            if case .signedIn(let account) = cliStatus, account.login.caseInsensitiveCompare(login) != .orderedSame {
+                GitHubCLI.dropCachedToken()
+                cliStatus = nil
+                cliRecheckPending = true
+                setAvailability(.checking)  // not a mismatch (which would switch the panel out of Work mode) while gh is asked
+                pollNow()
+                return
+            }
+            if statusReadInFlight && switched {
+                // gh is being asked right now, maybe before the switch: ask again once it answers.
+                GitHubCLI.dropCachedToken()
+                cliRecheckPending = true
+                return
+            }
         }
         updateAvailability()
     }
@@ -267,14 +286,24 @@ final class WorkStore: ObservableObject {
     }
 
     /// "GitHub rate limit, resuming at 14:32", while it lasts.
-    var rateLimitNote: String? {
-        guard let rateLimitedUntil, rateLimitedUntil > .now else { return nil }
-        return GitHubClient.ClientError.rateLimited(until: rateLimitedUntil).localizedDescription
+    var rateLimitNote: String? { Self.rateLimitNote(rateLimitedUntil, now: .now) }
+
+    /// Names the API that's paused when only one is; otherwise the latest end of them all.
+    nonisolated static func rateLimitNote(_ limits: [String: Date], now: Date) -> String? {
+        let active = limits.filter { $0.value > now }
+        guard let until = active.values.max() else { return nil }
+        let limit = switch Set(active.keys) {
+        case [RateLimits.core]: "GitHub REST rate limit"
+        case [RateLimits.graphQL]: "GitHub GraphQL rate limit"
+        default: "GitHub rate limit"
+        }
+        return "\(limit), resuming at \(until.formatted(date: .omitted, time: .shortened))"
     }
 
-    /// The regular pace, sooner (backing off) while the network is down, and not before a rate limit ends.
+    /// The regular pace, sooner (backing off) while the network is down, and not before GraphQL's rate limit ends.
+    /// A REST limit doesn't hold the loop: its requests fail without being sent, and pull requests still update.
     private var pollInterval: Duration {
-        if let rateLimitedUntil, rateLimitedUntil > .now { return .seconds(rateLimitedUntil.timeIntervalSinceNow + 1) }
+        if let until = rateLimitedUntil[RateLimits.graphQL], until > .now { return .seconds(until.timeIntervalSinceNow + 1) }
         if offlineAttempts > 0 { return GitHubClient.offlineRetryDelay(attempt: offlineAttempts - 1) }
         // After a failed refresh everything shown is kept data: once a minute is soon enough to try again.
         if errorMessage != nil { return isAnythingRunning ? .seconds(60) : Self.slowInterval }
@@ -343,8 +372,8 @@ final class WorkStore: ObservableObject {
         isLoading = true
         defer {
             isLoading = false
-            let resume = rateLimits.resumesAt()
-            if resume != rateLimitedUntil { rateLimitedUntil = resume }
+            let limited = rateLimits.limited()
+            if limited != rateLimitedUntil { rateLimitedUntil = limited }
         }
 
         do {
@@ -392,8 +421,36 @@ final class WorkStore: ObservableObject {
 
     private func updateCLIStatus() async throws {
         cliStatus = nil
-        cliStatus = try await GitHubCLI.status()
-        updateAvailability()
+        let generation = loginGeneration
+        statusReadInFlight = true
+        defer { statusReadInFlight = false }
+        let status = try await GitHubCLI.status()
+        switch Self.statusReadOutcome(status, contributionsLogin: contributionsLogin,
+                                      loginChangedDuringRead: loginGeneration != generation) {
+        case .apply:
+            cliStatus = status
+            updateAvailability()
+        case .recheck:
+            // Out of date before it finished: never a mismatch (which switches the panel out of Work mode) from it.
+            GitHubCLI.dropCachedToken()  // the read just cached the account it found
+            cliRecheckPending = true
+            setAvailability(.checking)
+            pollNow()
+        }
+    }
+
+    enum StatusReadOutcome: Equatable {
+        case apply
+        /// Contributions' account changed while gh was read, and the answer disagrees with it: ask gh again.
+        case recheck
+    }
+
+    /// A read that finished after Contributions' account changed may describe gh's previous account; only a
+    /// mismatch is in doubt (a match, or gh not set up, is the same answer either way).
+    nonisolated static func statusReadOutcome(_ status: GitHubCLI.Status, contributionsLogin: String?,
+                                              loginChangedDuringRead: Bool) -> StatusReadOutcome {
+        guard loginChangedDuringRead else { return .apply }
+        return WorkAvailability.resolve(status, contributionsLogin: contributionsLogin).isMismatch ? .recheck : .apply
     }
 
     /// A refresh that started for an account that's since been replaced.
@@ -930,17 +987,35 @@ final class WorkStore: ObservableObject {
 
     /// The picker opened: load the repo list if it's missing or more than a few minutes old.
     func loadReposIfNeeded(maxAge: TimeInterval = 300) {
-        guard !Self.isDemo, !isLoadingRepos, case .signedIn(let account) = cliStatus, availability.isReady else { return }
+        guard !Self.isDemo, case .signedIn(let account) = cliStatus, availability.isReady else { return }
         if let repoList, Date.now.timeIntervalSince(repoList.fetchedAt) < maxAge { return }
         let generation = accountGeneration
         let client = WorkClient(token: account.token, cache: restCache, rateLimits: rateLimits)
         Task { try? await loadRepos(client, generation: generation) }
     }
 
-    /// A failure keeps the previous list; only a rejected token is passed on.
+    /// Loads the repo list, or waits for the load already running for this account, so the poll and the picker
+    /// never fetch it twice at once and `isLoadingRepos` is true exactly while a load runs.
     private func loadRepos(_ client: WorkClient, generation: Int) async throws {
+        if let repoLoad, repoLoad.generation == generation { return try await repoLoad.task.value }
+        repoLoadCount += 1
+        let id = repoLoadCount
         isLoadingRepos = true
-        defer { isLoadingRepos = false }
+        let task = Task {
+            defer {
+                if repoLoad?.id == id {
+                    repoLoad = nil
+                    isLoadingRepos = false
+                }
+            }
+            try await performRepoLoad(client, generation: generation)
+        }
+        repoLoad = (id, generation, task)
+        try await task.value
+    }
+
+    /// A failure keeps the previous list; only a rejected token is passed on.
+    private func performRepoLoad(_ client: WorkClient, generation: Int) async throws {
         do {
             let list = try await client.repositories()
             try ensureSameAccount(generation)
@@ -1003,7 +1078,7 @@ final class WorkStore: ObservableObject {
         missingRuns = []
         restCache = RESTCache()
         rateLimits = RateLimits()
-        rateLimitedUntil = nil
+        rateLimitedUntil = [:]
         notificationTracker.reset()
         updateChosen()
     }

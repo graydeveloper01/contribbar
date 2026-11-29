@@ -124,6 +124,8 @@ struct WorkSnapshot: Equatable, Sendable {
     var incompleteApprovals: Set<String> = []
     /// When the poll was made.
     var takenAt: Date?
+    /// Items kept from earlier polls that were missing from this one, by `carryKey`: how many polls in a row.
+    var missedPolls: [String: Int] = [:]
 
     /// Builds one from the store's state. `yours` is what the Pull Requests tab shows (so its filters apply);
     /// review requests come from the raw lists, so turning the team filter on doesn't make them all look new.
@@ -190,24 +192,41 @@ struct WorkSnapshot: Equatable, Sendable {
     }
 
     /// After a poll with errors, items it couldn't load may be missing. Keeping their previous version means
-    /// that when they come back next time, they're not mistaken for new ones.
-    func keepingMissing(from old: WorkSnapshot) -> WorkSnapshot {
+    /// that when they come back next time, they're not mistaken for new ones. Only for `maxMissedPolls` partial
+    /// polls in a row, though: when every poll has errors (an org whose SAML session keeps failing), whatever was
+    /// really closed, merged or reviewed must still age out, or a later request for it would never be news.
+    func keepingMissing(from old: WorkSnapshot, maxMissedPolls: Int = WorkSnapshot.maxMissedPolls) -> WorkSnapshot {
         var merged = self
+        merged.missedPolls = [:]
+        func keep(_ key: String) -> Bool {
+            let missed = (old.missedPolls[key] ?? 0) + 1
+            guard missed <= maxMissedPolls else { return false }
+            merged.missedPolls[key] = missed
+            return true
+        }
         let prs = Set(yours.map(\.id))
-        merged.yours += old.yours.filter { !prs.contains($0.id) }
+        merged.yours += old.yours.filter { !prs.contains($0.id) && keep(Self.carryKey(pr: $0.id)) }
         let requests = Set(reviewRequests.map(\.id))
-        merged.reviewRequests += old.reviewRequests.filter { !requests.contains($0.id) }
+        merged.reviewRequests += old.reviewRequests.filter { !requests.contains($0.id) && keep(Self.carryKey(request: $0.id)) }
         if let oldDeploys = old.deploys {
             var deploys = merged.deploys ?? [:]
             for (repo, environments) in oldDeploys {
                 let current = deploys[repo] ?? []
                 let names = Set(current.map(\.name))
-                deploys[repo] = current + environments.filter { !names.contains($0.name) }
+                let kept = environments.filter { !names.contains($0.name) && keep(Self.carryKey(environment: $0.id)) }
+                if deploys[repo] != nil || !kept.isEmpty { deploys[repo] = current + kept }
             }
             merged.deploys = deploys
         }
         return merged
     }
+
+    /// Two partial polls in a row: enough to bridge a passing error without keeping what's gone for long.
+    static let maxMissedPolls = 2
+
+    static func carryKey(pr id: URL) -> String { "pr:\(id.absoluteString)" }
+    static func carryKey(request id: URL) -> String { "request:\(id.absoluteString)" }
+    static func carryKey(environment id: String) -> String { "deploy:\(id)" }
 }
 
 // MARK: - Events
@@ -268,7 +287,13 @@ enum NotificationEvents {
         func visible(_ request: WorkSnapshot.ReviewRequest) -> Bool { !request.viaTeam || includeTeamRequests }
         let requestedBefore = Dictionary(old.reviewRequests.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let cutoff = old.takenAt?.addingTimeInterval(-reentryGrace)
-        for request in new.reviewRequests where visible(request) && !(requestedBefore[request.id].map(visible) ?? false) {
+        for request in new.reviewRequests where visible(request) {
+            if let previous = requestedBefore[request.id], visible(previous) {
+                // Already in the queue. Unless it was only kept from before a poll with errors and has been
+                // requested again since (reviewed, then re-requested while that poll couldn't see it).
+                guard old.missedPolls[WorkSnapshot.carryKey(request: request.id)] != nil,
+                      let at = request.requestedAt, let before = previous.requestedAt, at > before else { continue }
+            }
             if let cutoff, let at = request.requestedAt, at < cutoff { continue }
             let who = request.author.map { "@\($0)" } ?? "Someone"
             let whom = request.viaTeam ? "your team" : "you"
