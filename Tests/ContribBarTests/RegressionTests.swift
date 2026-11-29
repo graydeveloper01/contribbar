@@ -270,12 +270,12 @@ private extension NotificationTracker {
 
     @Test func limitsHoldRequestsUntilTheyEnd() {
         let limits = RateLimits()
-        #expect(throws: Never.self) { try limits.check(now: now) }
-        limits.record(reset)
-        limits.record(now.addingTimeInterval(60))  // an earlier end doesn't shorten it
-        #expect(limits.resumesAt(now: now) == reset)
-        #expect(throws: GitHubClient.ClientError.self) { try limits.check(now: now) }
-        #expect(limits.resumesAt(now: reset.addingTimeInterval(1)) == nil)
+        #expect(throws: Never.self) { try limits.check(RateLimits.core, now: now) }
+        limits.record(reset, resource: RateLimits.core)
+        limits.record(now.addingTimeInterval(60), resource: RateLimits.core)  // an earlier end doesn't shorten it
+        #expect(limits.resumesAt(RateLimits.core, now: now) == reset)
+        #expect(throws: GitHubClient.ClientError.self) { try limits.check(RateLimits.core, now: now) }
+        #expect(limits.resumesAt(RateLimits.core, now: reset.addingTimeInterval(1)) == nil)
     }
 
     @Test func message() {

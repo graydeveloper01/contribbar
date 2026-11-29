@@ -24,11 +24,24 @@ enum TokenStore {
         ]
     }
 
-    /// May run `gh` (on its own queue, shared with the Work section's lookup).
-    static func resolve() async -> ResolvedToken? {
-        if let token = saved() { return ResolvedToken(token: token, source: .keychain) }
-        if let token = await ghCLIToken() { return ResolvedToken(token: token, source: .ghCLI) }
-        return nil
+    enum Resolution: Sendable {
+        case token(ResolvedToken)
+        case none
+        /// gh didn't answer in time (a Keychain prompt left open, say), or wasn't asked again after it didn't:
+        /// whether there's a token is unknown, which isn't the same as none.
+        case ghTimedOut
+    }
+
+    /// May run `gh` (on its own queue, shared with the Work section's lookup) unless `askGH` is false, which
+    /// counts as gh not answering. A token saved in the Keychain never needs gh.
+    static func resolve(askGH: Bool = true) async -> Resolution {
+        if let token = saved() { return .token(ResolvedToken(token: token, source: .keychain)) }
+        guard askGH else { return .ghTimedOut }
+        return switch await GitHubCLI.readLocal() {
+        case .installed(_, .token(let token)): .token(ResolvedToken(token: token, source: .ghCLI))
+        case .installed(_, .timedOut): .ghTimedOut
+        case .installed(_, .none), .notInstalled: .none
+        }
     }
 
     static func saved() -> String? {
@@ -54,11 +67,5 @@ enum TokenStore {
 
     static func clear() {
         SecItemDelete(baseQuery as CFDictionary)
-    }
-
-    /// Same lookup as the Work section (usual install locations, then the login shell; github.com's token only).
-    static func ghCLIToken() async -> String? {
-        guard case .installed(_, .token(let token)) = await GitHubCLI.readLocal() else { return nil }
-        return token
     }
 }

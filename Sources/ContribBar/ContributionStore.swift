@@ -20,23 +20,39 @@ final class ContributionStore: ObservableObject {
     @Published private(set) var tokenSource: TokenSource?
     @Published private(set) var dataSource: DataSource?
     @Published private(set) var username: String?
+    /// gh didn't answer the last time it was asked (a Keychain prompt left open, say). The regular loop doesn't ask
+    /// it again; opening the panel or refreshing does, as for Work.
+    private(set) var ghTimedOut = false
 
+    static let ghTimedOutMessage = "GitHub CLI didn't respond. Check again or refresh."
     private static let refreshInterval: Duration = .seconds(10 * 60)
+    private let defaults: UserDefaults
+    /// Test seams: where the token comes from, and the client it's used with.
+    private let resolveToken: @Sendable (_ askGH: Bool) async -> TokenStore.Resolution
+    private let clientMaker: ((String) -> GitHubClient)?
     private var loop: Task<Void, Never>?
     private var wakeObserver: NSObjectProtocol?
     /// A sooner refresh while the network is down (just woke, or launched at login before Wi-Fi joined).
     private var offlineRetry: Task<Void, Never>?
     private var offlineAttempts = 0
 
-    init() {
-        username = UserDefaults.standard.string(forKey: Self.usernameKey)
+    /// - Parameter polls: refresh now and every 10 minutes, and after waking (off in tests).
+    init(defaults: UserDefaults = .standard,
+         resolveToken: @escaping @Sendable (_ askGH: Bool) async -> TokenStore.Resolution = { await TokenStore.resolve(askGH: $0) },
+         makeClient: ((String) -> GitHubClient)? = nil,
+         polls: Bool = true) {
+        self.defaults = defaults
+        self.resolveToken = resolveToken
+        clientMaker = makeClient
+        username = defaults.string(forKey: Self.usernameKey)
         if WorkStore.isDemo {
             loadDemo()
             return
         }
+        guard polls else { return }
         loop = Task { [weak self] in
             while !Task.isCancelled {
-                await self?.refresh()
+                await self?.refresh(background: true)
                 try? await Task.sleep(for: Self.refreshInterval)
             }
         }
@@ -46,30 +62,44 @@ final class ContributionStore: ObservableObject {
             // The network is rarely back the moment the Mac wakes.
             Task { @MainActor in
                 try? await Task.sleep(for: GitHubClient.wakeDelay)
-                await self?.refresh()
+                await self?.refresh(background: true)
             }
         }
     }
 
+    /// Panel opened: refresh if the data is old, or gh didn't answer last time (it may be waiting on a Keychain prompt).
     func refreshIfStale(olderThan seconds: TimeInterval = 60) async {
-        guard let fetched = snapshot?.fetchedAt,
+        guard !ghTimedOut, let fetched = snapshot?.fetchedAt,
               Date.now.timeIntervalSince(fetched) < seconds
         else { return await refresh() }
     }
 
     /// Source order: a token (Keychain, then `gh`) uses the official API — for `username` if set,
     /// otherwise the token's own account. With no token, a username falls back to the public profile graph.
-    func refresh() async {
+    /// - Parameter background: the regular loop (or waking), which doesn't run gh again right after it didn't answer.
+    func refresh(background: Bool = false) async {
         guard !WorkStore.isDemo, !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
 
-        let resolved = await Task.detached(priority: .userInitiated) { await TokenStore.resolve() }.value
+        let askGH = !(background && ghTimedOut)
+        let resolution = await Task.detached(priority: .userInitiated) { [resolveToken] in await resolveToken(askGH) }.value
+        let resolved: ResolvedToken?
+        switch resolution {
+        case .token(let token): resolved = token
+        case .none: resolved = nil
+        case .ghTimedOut:
+            // Unknown, not signed out: keep what's shown (and where it came from) rather than ask for a username.
+            ghTimedOut = true
+            errorMessage = Self.ghTimedOutMessage
+            return
+        }
+        ghTimedOut = false
         tokenSource = resolved?.source
 
         do {
             if let resolved {
-                let client = Self.makeClient(resolved.token)
+                let client = (clientMaker ?? Self.makeClient)(resolved.token)
                 do {
                     snapshot = try await client.fetchSnapshot(login: username)  // retries transient failures itself
                     dataSource = .api(resolved.source)
@@ -132,7 +162,7 @@ final class ContributionStore: ObservableObject {
         let value = (trimmed?.isEmpty ?? true) ? nil : trimmed
         guard value != username else { return }
         username = value
-        UserDefaults.standard.set(value, forKey: Self.usernameKey)
+        defaults.set(value, forKey: Self.usernameKey)
         snapshot = nil  // don't keep showing the previous account's graph
         await refresh()
     }

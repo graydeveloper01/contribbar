@@ -126,7 +126,7 @@ enum GitHubCLI {
     /// `gh auth token` for github.com only: without `--hostname`, gh answers for its default host, which can
     /// be a GitHub Enterprise server whose token must never be sent to api.github.com. Blocking.
     private static func readToken(path: String) -> TokenRead {
-        switch run(path, tokenArguments, timeout: 10) {
+        switch run(path, tokenArguments, timeout: tokenTimeout) {
         case .output(let token) where !token.isEmpty: .token(token)
         case .timedOut: .timedOut
         case .output, .failed: .none
@@ -134,6 +134,9 @@ enum GitHubCLI {
     }
 
     static let tokenArguments = ["auth", "token", "--hostname", "github.com"]
+    /// After a gh upgrade, macOS asks whether gh may read its Keychain item, and gh waits on the answer: give
+    /// people time to read the prompt. A gh that really hangs is still killed (with everything it started).
+    static let tokenTimeout: TimeInterval = 60
 
     /// Forget the cached token and account (after a 401, or to see whether gh's account changed),
     /// so the next `status()` runs gh again.
