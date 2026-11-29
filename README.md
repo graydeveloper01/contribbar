@@ -10,9 +10,9 @@ Your GitHub contribution graph in the macOS menu bar, plus your pull requests, C
 |---|---|
 | <img src="docs/screenshots/today-dark.png" alt="Today tab: today's count with streaks and comparisons"> | <img src="docs/screenshots/week-light.png" alt="7 Days tab: bar chart of daily contributions"> |
 | **30 Days** | **Settings** |
-| <img src="docs/screenshots/month-light.png" alt="30 Days tab: bar chart with totals and best day"> | <img src="docs/screenshots/settings-light.png" alt="Settings: username, token, transparency slider"> |
+| <img src="docs/screenshots/month-light.png" alt="30 Days tab: bar chart with totals and best day"> | <img src="docs/screenshots/settings-light.png" alt="Settings: the GitHub CLI account and repos for CI and deploys, then which changes send a notification"> |
 
-<sub>Screenshots show [@torvalds](https://github.com/torvalds)'s public contribution graph, loaded with the username option.</sub>
+<sub>Screenshots show [@torvalds](https://github.com/torvalds)'s public contribution graph, loaded with the username option. The Settings and Work screenshots show the built-in demo data instead.</sub>
 
 The menu bar shows today's count next to the last 7 days as little green squares. Click it for a Liquid Glass panel with four views:
 
